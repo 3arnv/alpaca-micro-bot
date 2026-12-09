@@ -66,7 +66,7 @@ def grab(i):
 
 S = {}
 idxs = list(range(0, len(UNIVERSE), BATCH))
-with ThreadPoolExecutor(4) as ex:
+with ThreadPoolExecutor(2) as ex:
     for res in tqdm(ex.map(grab, idxs), total=len(idxs), desc="download"):
         if res is None:
             continue
