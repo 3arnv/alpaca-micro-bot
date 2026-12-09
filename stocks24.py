@@ -105,6 +105,7 @@ def main():
             acct = trading.get_account()
             eq = float(acct.equity)
             cash = float(acct.cash)
+            log.info("account ok eq=%.2f", eq)
             q = quotes(sess)
             for s, (bd, ak) in q.items():
                 hist[s].append((bd + ak) / 2)
@@ -162,7 +163,7 @@ def main():
                         log.warning("buy failed %s %s", s, e)
             log.info("eq=%.2f cash=%.2f sess=%s quotes=%d pos=%s", eq, cash, sess, len(q), sorted(pos))
         except Exception as e:
-            log.warning("loop error %s", e)
+            log.warning("loop error %s", str(e)[:150].replace("\n", " "))
         time.sleep(max(5, SAMPLE_SEC - (time.time() - t0)))
 
 
