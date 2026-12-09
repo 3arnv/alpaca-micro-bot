@@ -1,0 +1,26 @@
+name: train
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: python train.py
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          MONTHS: "12"
+          TRIALS: "6000"
+      - run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add micro.py universe.txt
+          git commit -m "trained settings" || true
+          git push
