@@ -29,14 +29,17 @@ def prep(df, items=None):
     flat = s.groupby(day).transform("max").to_numpy().astype(np.int32)
     first = pd.Series(np.arange(n)).groupby(day).transform("min").to_numpy()
     bar = (np.arange(n) - first).astype(np.int32)
-    return {"o": df["open"].to_numpy(dtype=np.float64), "h": h, "l": l, "c": c, "vwap": vwap, "atrp": atrp, "liq": liq, "ncnt": ncnt, "nsent": nsent,
+    f = np.float32
+    return {"o": df["open"].to_numpy(dtype=f), "h": h.astype(f), "l": l.astype(f), "c": c.astype(f), "vwap": vwap.astype(f), "atrp": atrp.astype(f), "liq": liq.astype(f), "ncnt": ncnt, "nsent": nsent,
             "mod": mod, "day": day, "bar": bar, "flat": flat, "n": n}
 
 
 def simulate(S, p, syms, day_lo, day_hi, slip=SLIP):
     chunks = []
     for sym in syms:
-        d = S[sym]
+        d = dict(S[sym])
+        for k in ("o", "h", "l", "c", "vwap", "atrp", "liq"):
+            d[k] = d[k].astype(np.float64)
         c, day = d["c"], d["day"]
         ef = ema_day(c, day, p["ema_f"])
         es = ema_day(c, day, p["ema_s"])
