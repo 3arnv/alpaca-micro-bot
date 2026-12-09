@@ -17,14 +17,10 @@ SYMBOLS = ["BTC/USD", "ETH/USD", "SOL/USD", "LTC/USD", "AVAX/USD", "LINK/USD", "
 BANKROLL = 10000
 ALLOC = 0.20
 MAX_POS = 3
-TAKE = 0.012
-STOP = 0.008
+MIN_PROFIT = 0.009
 RSI_LEN = 3
-RSI_BUY = 20
-RSI_SELL = 70
-MAX_HOLD_MIN = 45
-COOLDOWN_MIN = 15
-MAX_DRAWDOWN = 0.05
+RSI_BUY = 25
+COOLDOWN_MIN = 10
 LOG = "crypto_trades.csv"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -34,8 +30,6 @@ KEY = os.environ["ALPACA_API_KEY"]
 SECRET = os.environ["ALPACA_SECRET_KEY"]
 trading = TradingClient(KEY, SECRET, paper=True)
 data = CryptoHistoricalDataClient()
-entry = {}
-last_exit = {}
 
 
 def rsi(c, n):
@@ -74,16 +68,14 @@ def note(side, sym, qty, price, why):
 
 
 def main():
-    start_eq = float(trading.get_account().equity)
-    log.info("crypto bot started equity=%.2f bankroll=%s", start_eq, BANKROLL)
+    last_buy = {}
+    log.info("crypto bot started bankroll=%s profit-only exits", BANKROLL)
     while True:
+        t0 = time.time()
         try:
-            eq = float(trading.get_account().equity)
-            if eq < start_eq - BANKROLL * MAX_DRAWDOWN:
-                for p in trading.get_all_positions():
-                    trading.close_position(p.symbol)
-                log.warning("drawdown limit hit, stopped")
-                return
+            acct = trading.get_account()
+            eq = float(acct.equity)
+            cash = float(acct.cash)
             b = bars()
             pos = {p.symbol.replace("/", ""): p for p in trading.get_all_positions() if "/" in p.symbol or p.symbol.endswith("USD")}
             feats = {}
@@ -93,50 +85,43 @@ def main():
                 c = g["close"].to_numpy(dtype=float)
                 feats[s] = {"price": c[-1], "rsi": rsi(c[-60:], RSI_LEN), "ef": ema(c, 20)[-1], "es": ema(c, 50)[-1]}
             for key, p in list(pos.items()):
-                sym = key[:-3] + "/USD"
-                f = feats.get(sym)
                 pnl = float(p.unrealized_plpc)
-                held = (datetime.now(timezone.utc) - entry.setdefault(key, datetime.now(timezone.utc))).total_seconds() / 60
-                why = None
-                if pnl >= TAKE:
-                    why = "take_profit"
-                elif pnl <= -STOP:
-                    why = "stop"
-                elif f and f["rsi"] > RSI_SELL:
-                    why = "rsi_exit"
-                elif held >= MAX_HOLD_MIN:
-                    why = "time_stop"
-                if why:
-                    trading.close_position(p.symbol)
-                    entry.pop(key, None)
-                    last_exit[key] = datetime.now(timezone.utc)
-                    note("SELL", sym, p.qty, float(p.current_price), why)
-                    log.info("SELL %s %s", sym, why)
-                    pos.pop(key)
-            cash = float(trading.get_account().cash)
-            ranked = sorted([(s, f) for s, f in feats.items() if f["price"] > f["es"] and f["ef"] > f["es"] and f["rsi"] < RSI_BUY], key=lambda x: x[1]["rsi"])
-            for sym, f in ranked:
-                key = sym.replace("/", "")
-                if len(pos) >= MAX_POS:
-                    break
-                if key in pos:
-                    continue
-                le = last_exit.get(key)
-                if le and (datetime.now(timezone.utc) - le).total_seconds() < COOLDOWN_MIN * 60:
-                    continue
-                notional = round(min(BANKROLL * ALLOC, cash * 0.95), 2)
-                if notional < 10:
-                    break
-                trading.submit_order(MarketOrderRequest(symbol=sym, notional=notional, side=OrderSide.BUY, time_in_force=TimeInForce.GTC))
-                entry[key] = datetime.now(timezone.utc)
-                pos[key] = None
-                cash -= notional
-                note("BUY", sym, notional, f["price"], "entry")
-                log.info("BUY %s $%.2f rsi=%.1f", sym, notional, f["rsi"])
-            log.info("eq=%.2f scanned=%d signals=%d pos=%s", eq, len(feats), len(ranked), list(pos))
+                if pnl >= MIN_PROFIT:
+                    try:
+                        trading.close_position(key)
+                        note("sell", key, p.qty, float(p.current_price), "profit %.2f%%" % (pnl * 100))
+                        log.info("SELL %s profit %.2f%%", key, pnl * 100)
+                    except Exception as e:
+                        log.warning("sell failed %s %s", key, e)
+            held = set(pos.keys())
+            if len(held) < MAX_POS:
+                cands = []
+                for s, f in feats.items():
+                    k = s.replace("/", "")
+                    if k in held:
+                        continue
+                    if k in last_buy and (datetime.now(timezone.utc) - last_buy[k]).total_seconds() < COOLDOWN_MIN * 60:
+                        continue
+                    if f["price"] > f["es"] and f["ef"] > f["es"] and f["rsi"] < RSI_BUY:
+                        cands.append((f["rsi"], s, f["price"]))
+                cands.sort()
+                slots = MAX_POS - len(held)
+                for r, s, px in cands[:slots]:
+                    notional = round(min(BANKROLL * ALLOC, cash * 0.95), 2)
+                    if notional < 20:
+                        break
+                    try:
+                        trading.submit_order(MarketOrderRequest(symbol=s, notional=notional, side=OrderSide.BUY, time_in_force=TimeInForce.GTC))
+                        last_buy[s.replace("/", "")] = datetime.now(timezone.utc)
+                        cash -= notional
+                        note("buy", s, notional, px, "rsi %.1f" % r)
+                        log.info("BUY %s $%.2f rsi=%.1f", s, notional, r)
+                    except Exception as e:
+                        log.warning("buy failed %s %s", s, e)
+            log.info("eq=%.2f cash=%.2f scanned=%d pos=%s", eq, cash, len(feats), sorted(held))
         except Exception as e:
-            log.error("loop error: %s", e)
-        time.sleep(max(5, 60 - datetime.now().second + 2))
+            log.warning("loop error %s", e)
+        time.sleep(max(5, 60 - (time.time() - t0)))
 
 
 if __name__ == "__main__":
