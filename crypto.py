@@ -15,8 +15,8 @@ from alpaca.data.timeframe import TimeFrame
 
 SYMBOLS = ["BTC/USD", "ETH/USD", "SOL/USD", "LTC/USD", "AVAX/USD", "LINK/USD", "DOGE/USD", "BCH/USD", "DOT/USD", "UNI/USD"]
 BANKROLL = 10000
-ALLOC = 0.20
-MAX_POS = 3
+ALLOC = 0.15
+MAX_POS = 5
 MIN_PROFIT = 0.009
 RSI_LEN = 7
 RSI_BUY = 25
@@ -83,7 +83,7 @@ def main():
                 if len(g) < 60:
                     continue
                 c = g["close"].to_numpy(dtype=float)
-                feats[s] = {"price": c[-1], "rsi": rsi(c[-60:], RSI_LEN), "ef": ema(c, 20)[-1], "es": ema(c, 50)[-1], "brk": c[-1] > c[-11:-1].max(), "mom": c[-1] / c[-6] - 1}
+                feats[s] = {"price": c[-1], "rsi": rsi(c[-60:], RSI_LEN), "ef": ema(c, 20)[-1], "es": ema(c, 50)[-1], "brk": c[-1] > c[-11:-1].max(), "mom": c[-1] / c[-6] - 1, "mom15": c[-1] / c[-16] - 1, "vol": (c[-60:].max() - c[-60:].min()) / c[-60:].min()}
             for key, p in list(pos.items()):
                 pnl = float(p.unrealized_plpc)
                 if pnl >= MIN_PROFIT:
@@ -102,8 +102,8 @@ def main():
                         continue
                     if k in last_buy and (datetime.now(timezone.utc) - last_buy[k]).total_seconds() < COOLDOWN_MIN * 60:
                         continue
-                    if f["price"] > f["es"] and f["ef"] > f["es"] and f["brk"] and f["mom"] > 0.001 and 55 < f["rsi"] < 85:
-                        cands.append((-f["mom"], s, f["price"]))
+                    if f["price"] > f["es"] and f["ef"] > f["es"] and f["brk"] and f["mom"] > 0.003 and f["mom15"] > 0.006 and f["vol"] > 0.012 and 60 < f["rsi"] < 90:
+                        cands.append((-f["mom15"], s, f["price"]))
                 cands.sort()
                 slots = MAX_POS - len(held)
                 for r, s, px in cands[:slots]:
