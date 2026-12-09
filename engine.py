@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
-from core import ema_day, rsi_day, vwap_day, sim_symbol
+import news as nw
+from core import ema_day, rsi_day, vwap_day, sim_symbol, atr_pct_day, liq_day
 
 SLIP = 0.0003
 WARMUP = 30
@@ -9,7 +10,7 @@ ALLOC = 0.20
 INF = 10**9
 
 
-def prep(df):
+def prep(df, items=None):
     df = df.copy()
     df.index = df.index.tz_convert("America/New_York")
     df = df.between_time("09:30", "15:59")
@@ -17,15 +18,18 @@ def prep(df):
         return None
     idx = df.index
     n = len(df)
+    ncnt, nsent = nw.align(idx.as_unit("ns").asi8, items)
     mod = (idx.hour * 60 + idx.minute).to_numpy().astype(np.int32)
     day = ((idx.normalize().tz_localize(None) - pd.Timestamp("2000-01-01")).days).to_numpy().astype(np.int32)
     h, l, c, v = (df[k].to_numpy(dtype=np.float64) for k in ("high", "low", "close", "volume"))
     vwap = vwap_day(h, l, c, v, day)
+    atrp = atr_pct_day(h, l, c, day, 14)
+    liq = liq_day(c, v, day, 20)
     s = pd.Series(np.where(mod < FLAT_MIN, np.arange(n), -1))
     flat = s.groupby(day).transform("max").to_numpy().astype(np.int32)
     first = pd.Series(np.arange(n)).groupby(day).transform("min").to_numpy()
     bar = (np.arange(n) - first).astype(np.int32)
-    return {"o": df["open"].to_numpy(dtype=np.float64), "h": h, "l": l, "c": c, "vwap": vwap,
+    return {"o": df["open"].to_numpy(dtype=np.float64), "h": h, "l": l, "c": c, "vwap": vwap, "atrp": atrp, "liq": liq, "ncnt": ncnt, "nsent": nsent,
             "mod": mod, "day": day, "bar": bar, "flat": flat, "n": n}
 
 
@@ -39,7 +43,9 @@ def simulate(S, p, syms, day_lo, day_hi, slip=SLIP):
         rs = rsi_day(c, day, p["rsi_len"])
         out = np.empty(d["n"] // 3 + 10)
         k = sim_symbol(d["o"], d["h"], d["l"], c, d["vwap"], d["mod"], day, d["bar"], d["flat"], ef, es, rs,
-                       float(p["rsi_buy"]), float(p["rsi_sell"]), p["take"], p["stop"], int(p["max_hold"]),
+                       d["atrp"], d["liq"], d["ncnt"], d["nsent"], float(p["rsi_buy"]), float(p["rsi_sell"]), p["take_atr"], p["stop_atr"],
+                       int(p["max_hold"]), int(p["t_start"]), int(p["t_end"]), float(p["min_liq"]),
+                       int(p["news_mode"]), float(p["news_thr"]),
                        int(day_lo), int(day_hi), WARMUP, FLAT_MIN, slip, 5.0, out)
         chunks.append(out[:k])
     return np.concatenate(chunks) if chunks else np.array([])
@@ -57,14 +63,19 @@ def stats(r):
 def sample(rng):
     ef = int(rng.integers(8, 31))
     return {
-        "take": float(rng.choice([0.002, 0.003, 0.004, 0.005, 0.006, 0.008, 0.01, 0.015])),
-        "stop": float(rng.choice([0.002, 0.003, 0.004, 0.005, 0.007, 0.01])),
+        "take_atr": float(rng.choice([0.5, 0.75, 1.0, 1.5, 2.0, 3.0])),
+        "stop_atr": float(rng.choice([0.5, 0.75, 1.0, 1.5, 2.0])),
         "rsi_len": int(rng.choice([2, 3, 4, 5])),
         "rsi_buy": int(rng.choice([5, 10, 15, 20, 25, 30, 35])),
         "rsi_sell": int(rng.choice([55, 60, 65, 70, 75, 80, 85])),
         "ema_f": ef,
         "ema_s": int(rng.integers(ef + 10, 101)),
         "max_hold": int(rng.choice([10, 15, 20, 30, 45, 60])),
+        "t_start": int(rng.choice([600, 630, 660])),
+        "t_end": int(rng.choice([840, 900, 930])),
+        "min_liq": float(rng.choice([0, 5000, 20000, 50000])),
+        "news_mode": int(rng.choice([0, 0, 1, 2, 3])),
+        "news_thr": float(rng.choice([0.05, 0.15, 0.3])),
     }
 
 
