@@ -15,7 +15,7 @@ jobs:
       - name: train
         env:
           KEYS: ${{ secrets.ALPACA_KEYS }}
-          MONTHS: "12"
+          MONTHS: "24"
           TRIALS: "6000"
         run: |
           export ALPACA_API_KEY=$(echo "$KEYS" | sed -n 1p | tr -d '\r ')
