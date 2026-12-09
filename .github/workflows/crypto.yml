@@ -20,7 +20,7 @@ jobs:
       - run: pip install alpaca-py pandas numpy
       - name: trade
         env:
-          KEYS: ${{ secrets.ALPACA_KEYS }}
+          KEYS: ${{ secrets.CRYPTO_KEYS }}
         run: |
           export ALPACA_API_KEY=$(echo "$KEYS" | sed -n 1p | tr -d '\r ')
           export ALPACA_SECRET_KEY=$(echo "$KEYS" | sed -n 2p | tr -d '\r ')
