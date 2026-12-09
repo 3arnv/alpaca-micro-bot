@@ -1,0 +1,27 @@
+name: stocks24
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stocks24
+  cancel-in-progress: false
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install alpaca-py pandas numpy
+      - name: run
+        env:
+          KEYS: ${{ secrets.ALPACA_KEYS }}
+        run: |
+          export ALPACA_API_KEY=$(echo "$KEYS" | sed -n 1p | tr -d '\r ')
+          export ALPACA_SECRET_KEY=$(echo "$KEYS" | sed -n 2p | tr -d '\r ')
+          timeout 21300 python stocks24.py || true
