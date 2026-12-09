@@ -1,8 +1,5 @@
 name: live
 on:
-  schedule:
-    - cron: "25 14 * * 1-5"
-    - cron: "50 19 * * 1-5"
   workflow_dispatch:
 permissions:
   contents: read
