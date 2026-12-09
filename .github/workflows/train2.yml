@@ -12,15 +12,26 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
+      - uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: bars-${{ github.run_id }}
+          restore-keys: bars-
       - name: train
         env:
           KEYS: ${{ secrets.ALPACA_KEYS }}
           MONTHS: "24"
           TRIALS: "6000"
+          REFINE: "50"
         run: |
           export ALPACA_API_KEY=$(echo "$KEYS" | sed -n 1p | tr -d '\r ')
           export ALPACA_SECRET_KEY=$(echo "$KEYS" | sed -n 2p | tr -d '\r ')
           python train.py
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: cache
+          key: bars-${{ github.run_id }}
       - run: |
           git config user.name bot
           git config user.email bot@users.noreply.github.com
