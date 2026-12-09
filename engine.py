@@ -103,16 +103,24 @@ def search(S, trials=6000, refine=150, top_k=12, split=0.7, min_trades=150, sear
     cut = int(days[int(len(days) * split)])
     top = int(days[-1]) + 1
     log(f"{len(days)} days, {len(A)} search symbols, {len(B)} holdout symbols")
+    A0 = A[:15]
     A1 = A[:40]
-    cands = []
-    for _ in tqdm(range(trials), desc="screen"):
+    d0 = int(days[int(len(days) * split * 0.4)])
+    c0 = []
+    for _ in tqdm(range(trials), desc="screen1"):
         p = sample(rng)
+        t0 = stats(simulate(S, p, A0, 0, d0))
+        if t0["n"] >= max(10, min_trades // 12):
+            c0.append((p, t0["t"]))
+    c0.sort(key=lambda x: x[1], reverse=True)
+    cands = []
+    for p, _ in tqdm(c0[:1000], desc="screen2"):
         t1 = stats(simulate(S, p, A1, 0, cut))
         if t1["n"] >= min_trades // 4:
             cands.append((p, t1["t"]))
     cands.sort(key=lambda x: x[1], reverse=True)
     pool = []
-    for p, _ in tqdm(cands[:500], desc="full"):
+    for p, _ in tqdm(cands[:250], desc="full"):
         tr = stats(simulate(S, p, A, 0, cut))
         if tr["n"] >= min_trades:
             pool.append((p, tr))
