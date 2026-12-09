@@ -1,4 +1,5 @@
 import os
+import signal
 import csv
 import time
 import logging
@@ -31,6 +32,13 @@ ET = ZoneInfo("America/New_York")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("stocks24")
+
+
+def on_alarm(sig, frm):
+    raise TimeoutError("call hung")
+
+
+signal.signal(signal.SIGALRM, on_alarm)
 
 KEY = os.environ["ALPACA_API_KEY"]
 SECRET = os.environ["ALPACA_SECRET_KEY"]
@@ -95,11 +103,13 @@ def main():
     log.info("stocks24 started bankroll=%s profit-only exits", BANKROLL)
     while True:
         t0 = time.time()
+        signal.alarm(40)
         try:
             now = datetime.now(ET)
             sess = session(now)
             if sess is None:
                 log.info("market closed for the weekend, sleeping")
+                signal.alarm(0)
                 time.sleep(900)
                 continue
             acct = trading.get_account()
@@ -164,6 +174,7 @@ def main():
             log.info("eq=%.2f cash=%.2f sess=%s quotes=%d pos=%s", eq, cash, sess, len(q), sorted(pos))
         except Exception as e:
             log.warning("loop error %s", str(e)[:150].replace("\n", " "))
+        signal.alarm(0)
         time.sleep(max(5, SAMPLE_SEC - (time.time() - t0)))
 
 
