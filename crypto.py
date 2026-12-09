@@ -18,7 +18,7 @@ BANKROLL = 10000
 ALLOC = 0.20
 MAX_POS = 3
 MIN_PROFIT = 0.009
-RSI_LEN = 3
+RSI_LEN = 7
 RSI_BUY = 25
 COOLDOWN_MIN = 10
 LOG = "crypto_trades.csv"
@@ -83,7 +83,7 @@ def main():
                 if len(g) < 60:
                     continue
                 c = g["close"].to_numpy(dtype=float)
-                feats[s] = {"price": c[-1], "rsi": rsi(c[-60:], RSI_LEN), "ef": ema(c, 20)[-1], "es": ema(c, 50)[-1]}
+                feats[s] = {"price": c[-1], "rsi": rsi(c[-60:], RSI_LEN), "ef": ema(c, 20)[-1], "es": ema(c, 50)[-1], "brk": c[-1] > c[-11:-1].max(), "mom": c[-1] / c[-6] - 1}
             for key, p in list(pos.items()):
                 pnl = float(p.unrealized_plpc)
                 if pnl >= MIN_PROFIT:
@@ -102,8 +102,8 @@ def main():
                         continue
                     if k in last_buy and (datetime.now(timezone.utc) - last_buy[k]).total_seconds() < COOLDOWN_MIN * 60:
                         continue
-                    if f["price"] > f["es"] and f["ef"] > f["es"] and f["rsi"] < RSI_BUY:
-                        cands.append((f["rsi"], s, f["price"]))
+                    if f["price"] > f["es"] and f["ef"] > f["es"] and f["brk"] and f["mom"] > 0.001 and 55 < f["rsi"] < 85:
+                        cands.append((-f["mom"], s, f["price"]))
                 cands.sort()
                 slots = MAX_POS - len(held)
                 for r, s, px in cands[:slots]:
@@ -114,8 +114,8 @@ def main():
                         trading.submit_order(MarketOrderRequest(symbol=s, notional=notional, side=OrderSide.BUY, time_in_force=TimeInForce.GTC))
                         last_buy[s.replace("/", "")] = datetime.now(timezone.utc)
                         cash -= notional
-                        note("buy", s, notional, px, "rsi %.1f" % r)
-                        log.info("BUY %s $%.2f rsi=%.1f", s, notional, r)
+                        note("buy", s, notional, px, "mom %.3f" % -r)
+                        log.info("BUY %s $%.2f mom=%.3f", s, notional, -r)
                     except Exception as e:
                         log.warning("buy failed %s %s", s, e)
             log.info("eq=%.2f cash=%.2f scanned=%d pos=%s", eq, cash, len(feats), sorted(held))
