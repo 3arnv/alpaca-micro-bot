@@ -18,6 +18,8 @@ from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
 
 import engine
+import news as nw
+from alpaca.data.historical.news import NewsClient
 
 load_dotenv()
 MONTHS = int(os.getenv("MONTHS", "12"))
@@ -29,6 +31,7 @@ SECRET = os.environ["ALPACA_SECRET_KEY"]
 
 tc = TradingClient(KEY, SECRET, paper=True)
 client = StockHistoricalDataClient(KEY, SECRET)
+nclient = NewsClient(KEY, SECRET)
 
 if os.path.exists("universe.txt"):
     raw = [s.strip() for s in open("universe.txt") if s.strip()]
@@ -53,8 +56,9 @@ def grab(i):
     for _ in range(6):
         try:
             df = client.get_stock_bars(StockBarsRequest(symbol_or_symbols=b, timeframe=TimeFrame.Minute, start=start, end=end, feed=DataFeed.IEX)).df
-            pickle.dump(df, open(f, "wb"))
-            return df
+            items = nw.fetch(nclient, b, start - timedelta(days=1), end)
+            pickle.dump((df, items), open(f, "wb"))
+            return df, items
         except Exception:
             time.sleep(8)
     return None
@@ -63,11 +67,14 @@ def grab(i):
 S = {}
 idxs = list(range(0, len(UNIVERSE), BATCH))
 with ThreadPoolExecutor(4) as ex:
-    for df in tqdm(ex.map(grab, idxs), total=len(idxs), desc="download"):
+    for res in tqdm(ex.map(grab, idxs), total=len(idxs), desc="download"):
+        if res is None:
+            continue
+        df, items = res
         if df is None or df.empty:
             continue
         for s, g in df.groupby(level=0):
-            p = engine.prep(g.droplevel(0))
+            p = engine.prep(g.droplevel(0), items.get(s))
             if p is not None:
                 S[s] = p
         del df
@@ -86,8 +93,10 @@ if not good:
 else:
     b = good[0]["params"]
     print("USING", b)
-    m = {"TAKE_PCT": b["take"], "STOP_PCT": b["stop"], "MAX_HOLD_MIN": b["max_hold"], "RSI_LEN": b["rsi_len"],
-         "RSI_BUY": b["rsi_buy"], "RSI_SELL": b["rsi_sell"], "EMA_FAST": b["ema_f"], "EMA_SLOW": b["ema_s"]}
+    m = {"TAKE_ATR": b["take_atr"], "STOP_ATR": b["stop_atr"], "MAX_HOLD_MIN": b["max_hold"], "RSI_LEN": b["rsi_len"],
+         "RSI_BUY": b["rsi_buy"], "RSI_SELL": b["rsi_sell"], "EMA_FAST": b["ema_f"], "EMA_SLOW": b["ema_s"],
+         "T_START": b["t_start"], "T_END": b["t_end"], "MIN_LIQ": b["min_liq"],
+         "NEWS_MODE": b["news_mode"], "NEWS_THR": b["news_thr"]}
     src = open("micro.py").read()
     for k, v in m.items():
         src = re.sub(rf"^{k} = .*$", f"{k} = {v}", src, flags=re.M)
