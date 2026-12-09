@@ -1,0 +1,32 @@
+name: live
+on:
+  schedule:
+    - cron: "25 14 * * 1-5"
+    - cron: "50 19 * * 1-5"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live
+  cancel-in-progress: false
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: trade
+        env:
+          KEYS: ${{ secrets.ALPACA_KEYS }}
+          SCHED: ${{ github.event.schedule }}
+          DRY_RUN: "0"
+        run: |
+          export ALPACA_API_KEY=$(echo "$KEYS" | sed -n 1p | tr -d '\r ')
+          export ALPACA_SECRET_KEY=$(echo "$KEYS" | sed -n 2p | tr -d '\r ')
+          SECS=19200
+          if [ "$SCHED" = "50 19 * * 1-5" ]; then SECS=4500; fi
+          timeout $SECS python micro.py || true
