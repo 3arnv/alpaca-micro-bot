@@ -154,7 +154,9 @@ def main():
                     es = ema(c, SLOW)
                     ef = ema(c, FAST)
                     r = rsi(c[-40:], RSI_LEN)
-                    if es[-1] > es[-11] and c[-1] > es[-1] * 0.998 and ef[-1] > es[-1] * 0.999 and r < RSI_BUY:
+                    dip = es[-1] > es[-11] and c[-1] > es[-1] * 0.998 and ef[-1] > es[-1] * 0.999 and r < RSI_BUY
+                    run_up = es[-1] > es[-11] and ef[-1] > es[-1] and c[-1] >= c[-21:-1].max() and 55 < r < 80
+                    if dip or run_up:
                         cands.append((r, s))
                 cands.sort()
                 for r, s in cands[:slots]:
