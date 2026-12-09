@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, GetAssetsRequest
+from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest, GetAssetsRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, AssetClass, AssetStatus
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
@@ -27,8 +27,8 @@ ALLOC_PCT = 0.20
 MAX_POSITIONS = 3
 TAKE_ATR = 1.0
 STOP_ATR = 1.0
-T_START = 600
-T_END = 900
+T_START = 240
+T_END = 1180
 MIN_LIQ = 0
 NEWS_MODE = 0
 NEWS_THR = 0.15
@@ -45,6 +45,8 @@ COOLDOWN_MIN = 10
 MAX_TRADES_DAY = 20
 DAILY_LOSS_LIMIT = 0.02
 FLATTEN_MIN_BEFORE_CLOSE = 10
+SESSION_START = 240
+SESSION_END = 1200
 MAX_BAR_AGE_SEC = 240
 BATCH = 250
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
@@ -96,7 +98,7 @@ def _get(batch, start):
 
 def fetch_today(symbols):
     now = datetime.now(NY)
-    open_ny = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    open_ny = now.replace(hour=4, minute=0, second=0, microsecond=0)
     if cache["day"] != now.date():
         cache.update(day=now.date(), last=None, bars={})
     start = open_ny if cache["last"] is None else max(open_ny, cache["last"] - timedelta(minutes=3))
@@ -131,6 +133,21 @@ def analyze(df):
         "liq": float(core.liq_day(c, v, day, 20)[-1]),
         "age": (datetime.now(timezone.utc) - df.index[-1].to_pydatetime()).total_seconds(),
     }
+
+
+def regular_open():
+    try:
+        return trading.get_clock().is_open
+    except Exception:
+        return False
+
+
+def session_minute():
+    n = datetime.now(NY)
+    if n.weekday() >= 5:
+        return None
+    m = n.hour * 60 + n.minute
+    return m if SESSION_START <= m < SESSION_END else None
 
 
 def in_window():
@@ -178,9 +195,16 @@ def enter(sym, price, equity, cash, atrp):
     notional = round(min(BANKROLL * ALLOC_PCT, cash * 0.95), 2)
     if notional < 1:
         return False
-    log.info("BUY %s $%.2f @~%.2f", sym, notional, price)
+    reg = regular_open()
+    log.info("BUY %s $%.2f @~%.2f %s", sym, notional, price, "reg" if reg else "ext")
     if not DRY_RUN:
-        trading.submit_order(MarketOrderRequest(symbol=sym, notional=notional, side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
+        if reg:
+            trading.submit_order(MarketOrderRequest(symbol=sym, notional=notional, side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
+        else:
+            q = int(notional // price)
+            if q < 1:
+                return False
+            trading.submit_order(LimitOrderRequest(symbol=sym, qty=q, side=OrderSide.BUY, time_in_force=TimeInForce.DAY, limit_price=round(price * 1.003, 2), extended_hours=True))
     entry_time[sym] = datetime.now(timezone.utc)
     levels[sym] = (min(max(TAKE_ATR * atrp, 0.0015), 0.02), min(max(STOP_ATR * atrp, 0.0015), 0.015))
     state["trades"] += 1
@@ -191,7 +215,14 @@ def enter(sym, price, equity, cash, atrp):
 def exit_pos(sym, price, qty, why):
     log.info("SELL %s %s (%s)", sym, qty, why)
     if not DRY_RUN:
-        trading.close_position(sym)
+        if regular_open():
+            trading.close_position(sym)
+        else:
+            q = int(float(qty))
+            if q < 1:
+                log.warning("cannot sell fractional %s %s outside regular hours", sym, qty)
+                return
+            trading.submit_order(LimitOrderRequest(symbol=sym, qty=q, side=OrderSide.SELL, time_in_force=TimeInForce.DAY, limit_price=round(price * 0.997, 2), extended_hours=True))
     entry_time.pop(sym, None)
     levels.pop(sym, None)
     last_exit[sym] = datetime.now(timezone.utc)
@@ -204,14 +235,14 @@ def flatten_all(why):
 
 
 def step(clock, universe):
-    today = clock.timestamp.date()
+    today = datetime.now(NY).date()
     if state["day"] != today:
         state.update(day=today, trades=0, halted=False)
     acct = trading.get_account()
     equity = float(acct.equity)
     cash = float(acct.cash)
     day_pnl = (equity - float(acct.last_equity)) / BANKROLL
-    mins_left = (clock.next_close - clock.timestamp).total_seconds() / 60
+    mins_left = SESSION_END - session_minute()
     positions = {p.symbol: p for p in trading.get_all_positions()}
 
     if mins_left <= FLATTEN_MIN_BEFORE_CLOSE:
@@ -273,13 +304,11 @@ def main():
     universe = load_universe()
     while True:
         try:
-            clock = trading.get_clock()
-            if not clock.is_open:
-                wait = min((clock.next_open - clock.timestamp).total_seconds(), 1800)
-                log.info("closed, sleeping %ds", wait)
-                time.sleep(max(wait, 30))
+            if session_minute() is None:
+                log.info("outside 4am-8pm ET session, sleeping")
+                time.sleep(300)
                 continue
-            step(clock, universe)
+            step(None, universe)
         except KeyboardInterrupt:
             log.info("stopped")
             break
