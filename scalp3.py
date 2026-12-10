@@ -275,6 +275,39 @@ def entry(c, spr, wide, k=1.0):
     return sig, dip, tp
 
 
+def bk(dm, px, sess):
+    d = "5" if dm < 10 else "10" if dm < 20 else "20" if dm < 40 else "40"
+    p = "a" if px < 3 else "b" if px < 10 else "c"
+    return d + p + sess[0]
+
+
+def lrn(bstat, key, win):
+    if key is None:
+        return
+    st = bstat.setdefault(key, [0, 0, 0])
+    st[0 if win else 1] += 1
+    st[2] = time.time()
+    log.info("learn %s w=%d f=%d", key, st[0], st[1])
+
+
+def bgood(bstat, key):
+    st = bstat.get(key)
+    if not st:
+        return False, 1.0
+    if time.time() - st[2] > 3600:
+        bstat[key] = [0, 0, 0]
+        return False, 1.0
+    n = st[0] + st[1]
+    if n < 6:
+        return False, 1.0
+    f = st[1] / n
+    if f >= 0.6:
+        return True, 0.0
+    if f <= 0.2:
+        return False, 1.25
+    return False, 1.0
+
+
 def note(side, sym, qty, price, why, sig=0.0, dip=0.0, spr=0.0, sess="", dm=0.0):
     new = not os.path.exists(LOG)
     with open(LOG, "a", newline="") as f:
@@ -324,6 +357,7 @@ def main():
     gstat, sblock, gblock = {}, {}, {}
     recent = deque(maxlen=RECENT_N)
     failed, meta = set(), {}
+    bstat, bmeta = {}, {}
     log.info("scalp3 started seed=%d top_n=%d bankroll=%s", len(UNIVERSE), TOP_N, BANKROLL)
     while True:
         t0 = time.time()
@@ -400,9 +434,11 @@ def main():
             for s in [x for x in born if x not in pos]:
                 if s not in failed and s in meta:
                     gstat.setdefault(meta[s], [0, 0])[0] += 1
+                    lrn(bstat, bmeta.get(s), True)
                     recent.append(True)
                 failed.discard(s)
                 meta.pop(s, None)
+                bmeta.pop(s, None)
                 born.pop(s, None)
                 tp_px.pop(s, None)
                 tp_want.pop(s, None)
@@ -421,6 +457,7 @@ def main():
                     gg = meta.get(s, grp(s))
                     gstat.setdefault(gg, [0, 0])[1] += 1
                     recent.append(False)
+                    lrn(bstat, bmeta.get(s), False)
                     sblock[s] = time.time() + SYM_BLOCK_SEC
                     w_, f_ = gstat[gg]
                     if w_ + f_ >= GRP_MIN and f_ / (w_ + f_) >= GRP_FAIL:
@@ -483,6 +520,8 @@ def main():
                     dm = live.get(s, 0.0)
                     if dm < MIN_DAY:
                         continue
+                    if bgood(bstat, bk(dm, price, sess))[0]:
+                        continue
                     isw = dm >= WIDE_MOVE
                     spr = q[s][2]
                     if spr > SPREAD_M:
@@ -503,7 +542,7 @@ def main():
                     if gcount.get(g, 0) >= (1 if g == "idx" else MAX_GROUP):
                         continue
                     ask = q[s][1]
-                    qty = int(min(BANKROLL * (ALLOC_W if isw else ALLOC) * a_mult, cash * 0.95) // ask)
+                    qty = int(min(BANKROLL * (ALLOC_W if isw else ALLOC) * a_mult * bgood(bstat, bk(dm, ask, sess))[1], cash * 0.95) // ask)
                     if qty < 1:
                         continue
                     if s not in tradable:
@@ -523,6 +562,7 @@ def main():
                         slots -= 1
                         gcount[g] = gcount.get(g, 0) + 1
                         meta[s] = g
+                        bmeta[s] = bk(dm, ask, sess)
                         tp_base[s] = tp
                         taken.append(s)
                         if isw:
