@@ -16,7 +16,7 @@ from alpaca.data.requests import StockLatestQuoteRequest
 from alpaca.data.enums import DataFeed
 
 SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "XLK", "SMH", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "AMD", "NFLX", "COST", "JPM", "PLTR", "COIN"]
-BANKROLL = 20000
+BANKROLL = 10000
 ALLOC = 0.08
 MAX_POS = 10
 MIN_PROFIT = 0.0025
