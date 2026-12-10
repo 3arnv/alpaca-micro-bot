@@ -16,13 +16,21 @@ from alpaca.data.historical.screener import ScreenerClient
 from alpaca.data.requests import StockLatestQuoteRequest, MarketMoversRequest, MostActivesRequest
 from alpaca.data.enums import DataFeed
 
-BANKROLL = 10000
-ALLOC = 0.12
-MAX_POS = 6
-MIN_PRICE = 3.0
+BANKROLL = 20000
+ALLOC = 0.06
+ALLOC_W = 0.04
+MAX_POS = 8
+MIN_PRICE = 1.5
 MAX_PRICE = 600.0
 MIN_DAY_MOVE = 2.5
-MAX_DAY_MOVE = 80.0
+MAX_DAY_MOVE = 100000.0
+WIDE_MOVE = 40.0
+FLOOR_W = 0.03
+TARGET_W = 0.07
+TRAIL_START_W = 0.03
+TRAIL_DROP_W = 0.015
+SPREAD_DAY_W = 0.015
+SPREAD_NIGHT_W = 0.008
 SAMPLE_SEC = 15
 REFRESH_SEC = 60
 WARMUP = 10
@@ -93,7 +101,7 @@ def candidates():
 
 def quotes(syms, sess):
     feed = DataFeed.OVERNIGHT if sess == "overnight" else DataFeed.IEX
-    limit = SPREAD_NIGHT if sess == "overnight" else SPREAD_DAY
+    limit = SPREAD_NIGHT_W if sess == "overnight" else SPREAD_DAY_W
     out = {}
     syms = list(syms)
     for i in range(0, len(syms), 50):
@@ -105,7 +113,7 @@ def quotes(syms, sess):
         for s, q in r.items():
             if q.bid_price and q.ask_price and q.ask_price >= q.bid_price > 0:
                 if (q.ask_price - q.bid_price) / q.ask_price <= limit:
-                    out[s] = (float(q.bid_price), float(q.ask_price))
+                    out[s] = (float(q.bid_price), float(q.ask_price), (q.ask_price - q.bid_price) / q.ask_price)
     return out
 
 
@@ -127,6 +135,7 @@ def main():
     hist = {}
     day_move = {}
     peak = {}
+    wide = set()
     last_buy = {}
     bad = {}
     tradable = {}
@@ -151,7 +160,7 @@ def main():
             pos = {p.symbol: p for p in trading.get_all_positions() if p.asset_class.value == "us_equity"}
             watch = set(day_move) | set(pos)
             q = quotes(watch, sess)
-            for s, (bd, ak) in q.items():
+            for s, (bd, ak, _sp) in q.items():
                 h = hist.setdefault(s, [])
                 h.append((bd + ak) / 2)
                 if len(h) > 240:
@@ -172,13 +181,15 @@ def main():
                     continue
                 avg = float(p.avg_entry_price)
                 bid = q[s][0]
+                isw = s in wide or (day_move.get(s, 0) >= WIDE_MOVE)
+                fl, tg, ts, td = (FLOOR_W, TARGET_W, TRAIL_START_W, TRAIL_DROP_W) if isw else (FLOOR, TARGET, TRAIL_START, TRAIL_DROP)
                 peak[s] = max(peak.get(s, avg), bid)
-                if s in open_syms or bid < avg * (1 + FLOOR):
+                if s in open_syms or bid < avg * (1 + fl):
                     continue
                 why = None
-                if bid >= avg * (1 + TARGET):
+                if bid >= avg * (1 + tg):
                     why = "target"
-                elif peak[s] >= avg * (1 + TRAIL_START) and bid <= peak[s] * (1 - TRAIL_DROP):
+                elif peak[s] >= avg * (1 + ts) and bid <= peak[s] * (1 - td):
                     why = "trail"
                 if why:
                     try:
@@ -205,12 +216,31 @@ def main():
                     hi = c.max()
                     ef = ema(c, 5)
                     es = ema(c, 12)
-                    if mom > MOM_MIN and c[-1] >= hi * (1 - NEAR_HIGH) and c[-1] >= hi * (1 - FADE_MAX) and ef[-1] > es[-1] and c[-1] > ef[-1]:
+                    isw = dm >= WIDE_MOVE
+                    spr = q[s][2]
+                    if not isw and spr > (SPREAD_NIGHT if sess == "overnight" else SPREAD_DAY):
+                        continue
+                    if isw:
+                        if len(c) < 40:
+                            continue
+                        run15 = c[-1] / c[-min(60, len(c))] - 1
+                        run5 = c[-1] / c[-20] - 1
+                        low = c[-40:].min()
+                        if run15 > 0.25 or run5 > 0.12:
+                            continue
+                        if c[-1] / low - 1 < 0.01 or c[-1] / low - 1 > 0.18:
+                            continue
+                        if c[-1] >= hi * 0.998 or c[-1] < hi * 0.95:
+                            continue
+                        if not (mom > MOM_MIN and ef[-1] > es[-1] and c[-1] > ef[-1]):
+                            continue
+                        cands.append((-(mom * 100), s, mom, dm))
+                    elif mom > MOM_MIN and c[-1] >= hi * (1 - NEAR_HIGH) and c[-1] >= hi * (1 - FADE_MAX) and ef[-1] > es[-1] and c[-1] > ef[-1]:
                         cands.append((-(mom * 100 + dm * 0.1), s, mom, dm))
                 cands.sort()
                 for _, s, mom, dm in cands[:slots]:
                     ask = q[s][1]
-                    qty = int(min(BANKROLL * ALLOC, cash * 0.95) // ask)
+                    qty = int(min(BANKROLL * (ALLOC_W if dm >= WIDE_MOVE else ALLOC), cash * 0.95) // ask)
                     if qty < 1:
                         continue
                     if s not in tradable:
@@ -227,6 +257,8 @@ def main():
                         last_buy[s] = time.time()
                         cash -= qty * ask
                         peak[s] = ask
+                        if dm >= WIDE_MOVE:
+                            wide.add(s)
                         note("buy", s, qty, ask, "mover day %+.1f%% mom %+.2f%% %s" % (dm, mom * 100, sess))
                         log.info("BUY %s x%d @%.2f day %+.1f%% mom %+.2f%%", s, qty, ask, dm, mom * 100)
                     except Exception as e:
