@@ -12,7 +12,9 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import LimitOrderRequest, GetOrdersRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockLatestQuoteRequest
+from alpaca.data.requests import StockLatestQuoteRequest, StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+from datetime import timedelta
 from alpaca.data.enums import DataFeed
 
 SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "XLK", "SMH", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "AMD", "NFLX", "COST", "JPM", "PLTR", "COIN"]
@@ -24,11 +26,13 @@ RSI_LEN = 8
 RSI_MAX = 82
 FAST = 6
 SLOW = 18
-WARMUP = 24
+WARMUP = 32
 SAMPLE_SEC = 10
 COOLDOWN_MIN = 1
 MAX_SPREAD = 0.0007
 MOM_MIN = 0.0004
+BRK_LEN = 30
+VOL_MULT = 1.3
 LOG = "micro20k_trades.csv"
 ET = ZoneInfo("America/New_York")
 
@@ -83,6 +87,21 @@ def quotes(sess):
     return out
 
 
+def volume_ratio():
+    out = {}
+    try:
+        st = datetime.now(timezone.utc) - timedelta(minutes=40)
+        r = data.get_stock_bars(StockBarsRequest(symbol_or_symbols=SYMBOLS, timeframe=TimeFrame.Minute, start=st, feed=DataFeed.IEX))
+        for sym, bars in r.data.items():
+            vv = [float(b.volume) for b in bars]
+            if len(vv) >= 12:
+                base = np.mean(vv[-21:-2]) if len(vv) > 21 else np.mean(vv[:-2])
+                out[sym] = (np.mean(vv[-3:-1]) / base) if base > 0 else 0.0
+    except Exception as e:
+        log.warning("bars failed %s", e)
+    return out
+
+
 def note(side, sym, qty, price, why):
     new = not os.path.exists(LOG)
     with open(LOG, "a", newline="") as f:
@@ -101,6 +120,8 @@ def main():
     hist = {s: [] for s in SYMBOLS}
     last_buy = {}
     bad = {}
+    vr = {}
+    vr_at = 0
     log.info("micro20k started bankroll=%s profit-only exits", BANKROLL)
     while True:
         t0 = time.time()
@@ -126,6 +147,9 @@ def main():
                         trading.cancel_order_by_id(o.id)
                     except Exception:
                         pass
+            if sess == "day" and time.time() - vr_at > 60:
+                vr = volume_ratio()
+                vr_at = time.time()
             pos = {p.symbol: p for p in trading.get_all_positions() if p.asset_class.value == "us_equity"}
             open_syms = {o.symbol for o in trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))}
             for s, p in pos.items():
@@ -155,7 +179,7 @@ def main():
                     ef = ema(c, FAST)
                     r = rsi(c[-40:], RSI_LEN)
                     mom = c[-1] / c[-7] - 1
-                    if es[-1] > es[-7] and ef[-1] > es[-1] and c[-1] > ef[-1] and mom > MOM_MIN and 50 < r < RSI_MAX:
+                    if es[-1] > es[-7] and ef[-1] > es[-1] and c[-1] > ef[-1] and mom > MOM_MIN and 50 < r < RSI_MAX and c[-1] >= c[-BRK_LEN - 1:-1].max() and (sess != "day" or not vr or vr.get(s, 0) >= VOL_MULT):
                         cands.append((-mom, s, r))
                 cands.sort()
                 for _, s, r in cands[:slots]:
