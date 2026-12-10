@@ -57,6 +57,9 @@ GRP_BLOCK_SEC = 3600
 GRP_MIN = 3
 GRP_FAIL = 0.6
 RECENT_N = 20
+MAX_CORR = 0.6
+MAX_CLUSTER = 2
+CORR_N = 60
 ET = ZoneInfo("America/New_York")
 
 GROUPS = {
@@ -87,6 +90,20 @@ screen = ScreenerClient(KEY, SECRET)
 
 def ema(c, n):
     return pd.Series(c).ewm(span=n, adjust=False).mean().to_numpy()
+
+
+def rcorr(a, b):
+    if a is None or b is None:
+        return 0.0
+    n = min(len(a), len(b), CORR_N)
+    if n < 20:
+        return 0.0
+    x = np.diff(np.log(a[-n:]))
+    y = np.diff(np.log(b[-n:]))
+    if x.std() == 0 or y.std() == 0:
+        return 0.0
+    c = float(np.corrcoef(x, y)[0, 1])
+    return c if c == c else 0.0
 
 
 def grp(s):
@@ -444,9 +461,12 @@ def main():
                     sig, dip, tp = e
                     cands.append((-(tp / (sig * 4.47)), s, sig, dip, spr, dm, isw))
                 cands.sort()
+                taken = list(pos) + [x for x in open_syms if x not in pos]
                 for _, s, sig, dip, spr, dm, isw in cands:
                     if slots <= 0 or exposure >= BANKROLL * MAX_EXPOSURE:
                         break
+                    if sum(1 for x in taken if rcorr(bars.get(s), bars.get(x)) > MAX_CORR) >= MAX_CLUSTER - 1:
+                        continue
                     g = grp(s)
                     if gcount.get(g, 0) >= (1 if g == "idx" else MAX_GROUP):
                         continue
@@ -471,6 +491,7 @@ def main():
                         slots -= 1
                         gcount[g] = gcount.get(g, 0) + 1
                         meta[s] = g
+                        taken.append(s)
                         if isw:
                             wide.add(s)
                         note("buy", s, qty, ask, "pullback", sig, dip, spr, sess, dm)
