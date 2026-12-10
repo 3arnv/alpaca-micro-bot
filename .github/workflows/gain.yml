@@ -1,0 +1,37 @@
+name: gain
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: Symbols to buy (space separated)
+        default: CNEY YSXT JUNS
+permissions:
+  contents: read
+concurrency:
+  group: gain
+  cancel-in-progress: false
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install alpaca-py
+      - name: run
+        env:
+          KEYS: ${{ secrets.ALPACA_KEYS_GAIN }}
+          SYMBOLS: ${{ github.event.inputs.symbols }}
+        run: |
+          export ALPACA_API_KEY=$(echo "$KEYS" | sed -n 1p | tr -d '\r ')
+          export ALPACA_SECRET_KEY=$(echo "$KEYS" | sed -n 2p | tr -d '\r ')
+          timeout 21300 python gain.py || true
+      - name: logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gain-logs
+          path: gain_trades.csv
+          if-no-files-found: ignore
