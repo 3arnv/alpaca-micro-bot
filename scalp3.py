@@ -63,6 +63,7 @@ SPREAD_M = 0.004
 TP_M_MIN = 0.006
 TP_M_MAX = 0.02
 EXCL = {"UVXY", "VXX", "SVXY", "VIXY", "UVIX", "SVIX", "SQQQ", "SPXU", "SOXS", "TZA", "SDOW", "SPXS", "TECS", "FAZ"}
+NOETF = ("ETF", "ETN", "FUND", "TRUST", "ULTRA", "PROSHARES", "DIREXION", "2X", "3X", "INVERSE", "LEVERAGED", "BEAR", "SHORT", "VOLATILITY")
 MAX_CORR = 0.6
 MAX_CLUSTER = 2
 CORR_N = 60
@@ -158,7 +159,7 @@ def all_symbols():
     try:
         for a in trading.get_all_assets(GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)):
             ex = getattr(a.exchange, "value", a.exchange)
-            if a.tradable and ok_symbol(a.symbol) and str(ex) in EXCHANGES:
+            if a.tradable and ok_symbol(a.symbol) and str(ex) in EXCHANGES and not any(k in str(getattr(a, "name", "") or "").upper() for k in NOETF):
                 out.append(a.symbol)
     except Exception as e:
         log.warning("assets failed %s", e)
