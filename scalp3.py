@@ -57,6 +57,12 @@ GRP_BLOCK_SEC = 3600
 GRP_MIN = 3
 GRP_FAIL = 0.6
 RECENT_N = 20
+MIN_DAY = 5.0
+MAX_DAY = 400.0
+SPREAD_M = 0.004
+TP_M_MIN = 0.006
+TP_M_MAX = 0.02
+EXCL = {"UVXY", "VXX", "SVXY", "VIXY", "UVIX", "SVIX", "SQQQ", "SPXU", "SOXS", "TZA", "SDOW", "SPXS", "TECS", "FAZ"}
 MAX_CORR = 0.6
 MAX_CLUSTER = 2
 CORR_N = 60
@@ -159,7 +165,7 @@ def all_symbols():
     return out
 
 
-def scan_chunk(syms, scores):
+def scan_chunk(syms, scores, pc):
     for i in range(0, len(syms), 200):
         try:
             snaps = data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=syms[i:i + 200], feed=DataFeed.IEX))
@@ -170,15 +176,21 @@ def scan_chunk(syms, scores):
             try:
                 b = sn.daily_bar
                 qt = sn.latest_quote
+                pb = sn.previous_daily_bar
                 if b is None or qt is None or not (MIN_PRICE <= b.close <= MAX_PRICE):
                     scores.pop(s, None)
                     continue
+                today = datetime.now(ET).date()
+                stale = b.timestamp.astimezone(ET).date() < today
+                ref = b.close if stale else (pb.close if pb is not None else None)
                 sp = (qt.ask_price - qt.bid_price) / qt.ask_price if qt.ask_price and qt.ask_price >= qt.bid_price > 0 else 1.0
                 sc = b.close * b.volume
-                if sp <= 0.003 and sc >= MIN_SCORE:
+                if ref and sp <= SPREAD_M and sc >= MIN_SCORE:
                     scores[s] = sc
+                    pc[s] = float(ref)
                 else:
                     scores.pop(s, None)
+                    pc.pop(s, None)
             except Exception:
                 continue
 
@@ -230,6 +242,7 @@ def series(s, bars, hist, price):
 
 
 def entry(c, spr, wide, k=1.0):
+    big = wide
     r = np.diff(np.log(c[-31:]))
     sig = float(r.std())
     if sig <= 0:
@@ -252,8 +265,12 @@ def entry(c, spr, wide, k=1.0):
             return None
         tp = TP_W
     else:
-        tp = min(TP_MAX, max(TP_MIN, 3 * spr + 0.0005))
-        if tp > 1.5 * sig * math.sqrt(20) or spr * 4 > tp:
+        if c[-1] / c[-min(60, len(c))] - 1 > 0.10 or c[-1] / c[-20] - 1 > 0.05:
+            return None
+        if c[-1] < c[-40:].max() * 0.96:
+            return None
+        tp = min(TP_M_MAX, max(TP_M_MIN, 1.5 * sig * math.sqrt(15), 3 * spr + 0.001))
+        if tp > 2.5 * sig * math.sqrt(20) or spr * 4 > tp:
             return None
     return sig, dip, tp
 
@@ -301,7 +318,8 @@ def main():
     last_buy, bad, tradable = {}, {}, {}
     hwm = BANKROLL
     cand_at = bars_at = 0
-    allsyms, scan_i, scores = [], 0, {}
+    allsyms, scan_i, scores, pc = [], 0, {}, {}
+    tp_base = {}
     scan_at = 0
     gstat, sblock, gblock = {}, {}, {}
     recent = deque(maxlen=RECENT_N)
@@ -336,15 +354,23 @@ def main():
                     scan_i = 0
                     scan_at = time.time()
             if allsyms and scan_i < len(allsyms):
-                scan_chunk(allsyms[scan_i:scan_i + SCAN_CHUNK], scores)
+                scan_chunk(allsyms[scan_i:scan_i + SCAN_CHUNK], scores, pc)
                 scan_i += SCAN_CHUNK
-            wide_u = sorted(scores, key=scores.get, reverse=True)[:TOP_N]
+            wide_u = [x for x in scores if x in pc and not (x in EXCL)]
             if time.time() - cand_at > REFRESH_SEC:
                 day_move = movers()
                 cand_at = time.time()
             pos = {p.symbol: p for p in trading.get_all_positions() if p.asset_class.value == "us_equity"}
-            watch = set(UNIVERSE) | set(wide_u) | set(day_move) | set(pos) | {"SPY"}
-            q = quotes(watch, sess)
+            q_all = quotes(set(pos) | {"SPY"} | set(wide_u) | {x for x, v in day_move.items() if v >= MIN_DAY}, sess)
+            live = {}
+            for x, (bd, ak, _s) in q_all.items():
+                if x in pc and pc[x] > 0:
+                    live[x] = ((bd + ak) / 2 / pc[x] - 1) * 100
+                elif x in day_move:
+                    live[x] = day_move[x]
+            gain = {x for x, v in live.items() if MIN_DAY <= v <= MAX_DAY}
+            watch = gain | set(pos) | {"SPY"}
+            q = {x: v for x, v in q_all.items() if x in watch}
             if time.time() - bars_at > BARS_SEC:
                 bars = load_bars([s for s in q])
                 bars_at = time.time()
@@ -369,6 +395,8 @@ def main():
                     except Exception:
                         pass
             open_syms = {o.symbol for o in orders}
+            for s in [x for x in tp_base if x not in pos]:
+                tp_base.pop(s, None)
             for s in [x for x in born if x not in pos]:
                 if s not in failed and s in meta:
                     gstat.setdefault(meta[s], [0, 0])[0] += 1
@@ -403,8 +431,10 @@ def main():
                 old = age > STALE_SEC
                 if isw:
                     tpv = 0.004 if old else TP_W
+                elif old:
+                    tpv = max(2 * sp + 0.0005, 0.002)
                 else:
-                    tpv = max(2 * sp + 0.0005, 0.001) if old else min(TP_MAX, max(TP_MIN, 3 * sp + 0.0005))
+                    tpv = tp_base.setdefault(s, min(TP_MAX, max(TP_MIN, 3 * sp + 0.0005)))
                 px = math.ceil(max(bid, avg * (1 + tpv)) * 100) / 100
                 tp_want[s] = px
                 if s in open_syms:
@@ -435,7 +465,7 @@ def main():
                     gcount[grp(s)] = gcount.get(grp(s), 0) + 1
                 cands = []
                 for s in q:
-                    if s in pos or s in open_syms:
+                    if s in pos or s in open_syms or s == "SPY" or s in EXCL:
                         continue
                     price = (q[s][0] + q[s][1]) / 2
                     if not (MIN_PRICE <= price <= MAX_PRICE):
@@ -450,19 +480,21 @@ def main():
                     c, src = series(s, bars, hist, price)
                     if c is None:
                         continue
-                    dm = day_move.get(s, 0.0)
+                    dm = live.get(s, 0.0)
+                    if dm < MIN_DAY:
+                        continue
                     isw = dm >= WIDE_MOVE
                     spr = q[s][2]
-                    if not isw and spr > (SPREAD_NIGHT if sess == "overnight" else SPREAD_DAY):
+                    if spr > SPREAD_M:
                         continue
                     e = entry(c, spr, isw, k_dip)
                     if e is None:
                         continue
                     sig, dip, tp = e
-                    cands.append((-(tp / (sig * 4.47)), s, sig, dip, spr, dm, isw))
+                    cands.append((-(tp / (sig * 4.47)), s, sig, dip, spr, dm, isw, tp))
                 cands.sort()
                 taken = list(pos) + [x for x in open_syms if x not in pos]
-                for _, s, sig, dip, spr, dm, isw in cands:
+                for _, s, sig, dip, spr, dm, isw, tp in cands:
                     if slots <= 0 or exposure >= BANKROLL * MAX_EXPOSURE:
                         break
                     if sum(1 for x in taken if rcorr(bars.get(s), bars.get(x)) > MAX_CORR) >= MAX_CLUSTER - 1:
@@ -491,6 +523,7 @@ def main():
                         slots -= 1
                         gcount[g] = gcount.get(g, 0) + 1
                         meta[s] = g
+                        tp_base[s] = tp
                         taken.append(s)
                         if isw:
                             wide.add(s)
