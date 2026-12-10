@@ -359,6 +359,7 @@ def main():
     recent = deque(maxlen=RECENT_N)
     failed, meta = set(), {}
     bstat, bmeta = {}, {}
+    peak, tcount = {}, {}
     log.info("scalp3 started seed=%d top_n=%d bankroll=%s", len(UNIVERSE), TOP_N, BANKROLL)
     while True:
         t0 = time.time()
@@ -440,6 +441,8 @@ def main():
                 failed.discard(s)
                 meta.pop(s, None)
                 bmeta.pop(s, None)
+                peak.pop(s, None)
+                tcount.pop(s, None)
                 born.pop(s, None)
                 tp_px.pop(s, None)
                 tp_want.pop(s, None)
@@ -465,6 +468,29 @@ def main():
                         gblock[gg] = time.time() + GRP_BLOCK_SEC
                         log.info("group %s blocked 1h (%d win %d fail)", gg, w_, f_)
                     save_state(gstat, {k: v for k, v in sblock.items()}, recent)
+                peak[s] = max(peak.get(s, avg), bid)
+                pk = peak[s] / avg - 1
+                trail = pk >= 0.004 and bid <= avg + 0.5 * (peak[s] - avg) and bid > avg * 1.0012
+                tcount[s] = tcount.get(s, 0) + 1 if trail else 0
+                if tcount[s] >= 2:
+                    if s in open_syms:
+                        for o in orders:
+                            if o.symbol == s and o.side == OrderSide.SELL:
+                                try:
+                                    trading.cancel_order_by_id(o.id)
+                                except Exception:
+                                    pass
+                        continue
+                    tpx = math.ceil(max(bid * 0.9995, avg * 1.001) * 100) / 100
+                    try:
+                        trading.submit_order(LimitOrderRequest(symbol=s, qty=int(float(p.qty)), side=OrderSide.SELL, time_in_force=TimeInForce.DAY, limit_price=tpx, extended_hours=True))
+                        tp_px[s] = tpx
+                        tp_want[s] = tpx
+                        note("sell", s, p.qty, tpx, "trail peak +%.2f%%" % (pk * 100), sess=sess)
+                        log.info("TRAIL SELL %s @%.2f peak +%.2f%%", s, tpx, pk * 100)
+                    except Exception as e:
+                        log.warning("trail sell failed %s %s", s, e)
+                    continue
                 isw = s in wide
                 old = age > STALE_SEC
                 if isw:
