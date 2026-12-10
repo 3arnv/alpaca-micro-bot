@@ -22,7 +22,7 @@ ARM = 0.03
 KEEP = 0.65
 FLOOR = 0.002
 CONFIRM = 2
-SAMPLE = 5
+SAMPLE = 3
 BUY_WAIT = 45
 SELL_WAIT = 20
 LOG = "gain_trades.csv"
@@ -142,7 +142,7 @@ def main():
                     gain = bid / avg - 1
                     pk = peak[s] / avg - 1
                     if pk >= ARM:
-                        floor = avg + KEEP * (peak[s] - avg)
+                        floor = avg + (0.8 if pk >= 0.08 else KEEP) * (peak[s] - avg)
                     elif pk >= FLOOR * 2:
                         floor = avg * (1 + FLOOR)
                     else:
@@ -150,7 +150,7 @@ def main():
                     hit = floor is not None and bid <= floor and bid > avg * (1 + FLOOR / 2)
                     below[s] = below.get(s, 0) + 1 if hit else 0
                     stat.append("%s %+.1f%% pk %+.1f%% fl %s" % (s, gain * 100, pk * 100, "-" if floor is None else "%.4f" % floor))
-                    if below[s] >= CONFIRM:
+                    if below[s] >= (1 if pk >= 0.08 else CONFIRM):
                         px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True)
                         o = osell.get(s)
                         if o is not None and (datetime.now(timezone.utc) - o.submitted_at).total_seconds() < SELL_WAIT:
