@@ -180,8 +180,9 @@ def main():
                     peak[s] = max(peak.get(s, avg), bid)
                     gain = bid / avg - 1
                     pk = peak[s] / avg - 1
-                    if pk >= ARM:
-                        floor = avg + (0.8 if pk >= 0.08 else KEEP) * (peak[s] - avg)
+                    kp = 0.88 if pk >= 0.25 else 0.8 if pk >= 0.08 else KEEP if pk >= ARM else 0.55 if pk >= 0.02 else 0.4 if pk >= 0.01 else 0
+                    if kp:
+                        floor = max(avg * (1 + FLOOR), avg + kp * (peak[s] - avg))
                     elif pk >= FLOOR * 2:
                         floor = avg * (1 + FLOOR)
                     else:
@@ -189,7 +190,7 @@ def main():
                     hit = floor is not None and bid <= floor and bid > avg * (1 + FLOOR / 2)
                     below[s] = below.get(s, 0) + 1 if hit else 0
                     stat.append("%s %+.1f%% pk %+.1f%% fl %s" % (s, gain * 100, pk * 100, "-" if floor is None else "%.4f" % floor))
-                    if below[s] >= (1 if pk >= 0.08 else CONFIRM):
+                    if below[s] >= (1 if pk >= 0.02 else CONFIRM):
                         px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True)
                         o = osell.get(s)
                         if o is not None and (datetime.now(timezone.utc) - o.submitted_at).total_seconds() < SELL_WAIT:
