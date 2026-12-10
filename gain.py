@@ -12,7 +12,8 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import LimitOrderRequest, GetOrdersRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockLatestQuoteRequest
+from alpaca.data.historical.screener import ScreenerClient
+from alpaca.data.requests import StockLatestQuoteRequest, MarketMoversRequest
 from alpaca.data.enums import DataFeed
 
 BANKROLL = 20000
@@ -26,6 +27,9 @@ SAMPLE = 3
 BUY_WAIT = 45
 SELL_WAIT = 20
 LOG = "gain_trades.csv"
+AUTO = os.environ.get("AUTO", "1") == "1"
+AUTO_MIN = 40.0
+MAX_SYMS = 6
 ET = ZoneInfo("America/New_York")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -36,6 +40,7 @@ KEY = os.environ["ALPACA_API_KEY"]
 SECRET = os.environ["ALPACA_SECRET_KEY"]
 trading = TradingClient(KEY, SECRET, paper=True)
 data = StockHistoricalDataClient(KEY, SECRET)
+screen = ScreenerClient(KEY, SECRET)
 
 
 def session(now):
@@ -79,6 +84,19 @@ def quote(sym, sess):
     return None
 
 
+def autos(have):
+    out = []
+    try:
+        mv = screen.get_market_movers(MarketMoversRequest(top=30))
+        for g in mv.gainers:
+            x = g.symbol
+            if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN and x not in have:
+                out.append(x)
+    except Exception as e:
+        log.warning("auto movers failed %s", e)
+    return out
+
+
 def _hang(a, b):
     raise TimeoutError("hung call")
 
@@ -89,6 +107,15 @@ def main():
     n = 0
     peak, below, done, sold = {}, {}, set(), set()
     ok = {}
+    auto_at = 0
+    try:
+        today = datetime.now(ET).date()
+        for o in trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=200)):
+            if float(o.filled_qty or 0) > 0 and o.submitted_at.astimezone(ET).date() == today:
+                done.add(o.symbol)
+    except Exception as e:
+        log.warning("history failed %s", e)
+    log.info("already traded today: %s", sorted(done))
     for s in SYMS:
         try:
             a = trading.get_asset(s)
@@ -113,6 +140,18 @@ def main():
                 signal.alarm(0)
                 time.sleep(900)
                 continue
+            if AUTO and time.time() - auto_at > 60 and len(live) < MAX_SYMS:
+                auto_at = time.time()
+                for x in autos(set(live) | set(SYMS) | done):
+                    if len(live) >= MAX_SYMS:
+                        break
+                    try:
+                        a = trading.get_asset(x)
+                        if a.tradable and a.status.value == "active":
+                            live.append(x)
+                            log.info("AUTO add %s", x)
+                    except Exception:
+                        pass
             acct = trading.get_account()
             eq = float(acct.equity)
             cash = float(acct.cash)
@@ -183,7 +222,7 @@ def main():
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
                         continue
-                    qty = int(min(per, cash * 0.98) // ask)
+                    qty = int(min(BANKROLL * USE / max(3, len(live)), cash * 0.98) // ask)
                     if qty < 1:
                         continue
                     px = rp(ask * 1.004, True)
