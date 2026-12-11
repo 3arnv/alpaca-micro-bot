@@ -35,7 +35,7 @@ ET = ZoneInfo("America/New_York")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gain")
 
-SYMS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "CNEY YSXT JUNS").replace(",", " ").split() if s.strip()]
+SYMS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "").replace(",", " ").split() if s.strip()]
 KEY = os.environ["ALPACA_API_KEY"]
 SECRET = os.environ["ALPACA_SECRET_KEY"]
 trading = TradingClient(KEY, SECRET, paper=True)
