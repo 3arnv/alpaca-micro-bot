@@ -39,6 +39,11 @@ CUT_AGE = 90
 FAST_DD = 0.08
 FAST_AGE = 20
 HOT = set()
+MAX_POS = 4
+POS_CAP = 0.15
+HARD_DD = 0.10
+DD_HALT = 0.005
+HALT_SEC = 1800
 LEARN_N = 3
 LEARN_EVERY = 120
 ET = ZoneInfo("America/New_York")
@@ -221,6 +226,7 @@ def main():
     lf, lf_at = {}, 0
     dm = {}
     lst, learn_at = {}, 0
+    eqhi, eqday, halt_until = 0.0, None, 0
     try:
         today = datetime.now(ET).date()
         for o in trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=200)):
@@ -285,6 +291,14 @@ def main():
             acct = trading.get_account()
             eq = float(acct.equity)
             cash = float(acct.cash)
+            td = datetime.now(ET).date()
+            if eqday != td:
+                eqday, eqhi = td, eq
+            eqhi = max(eqhi, eq)
+            if eq < eqhi * (1 - DD_HALT) and time.time() > halt_until:
+                halt_until = time.time() + HALT_SEC
+                eqhi = eq
+                log.info("DAY BRAKE eq=%.2f pause buys %ds", eq, HALT_SEC)
             pos = {p.symbol: p for p in trading.get_all_positions()}
             orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
             obuy = {o.symbol: o for o in orders if o.side == OrderSide.BUY}
@@ -322,7 +336,7 @@ def main():
                     below[s] = below.get(s, 0) + 1 if hit else 0
                     stat.append("%s %+.1f%% pk %+.1f%% fl %s" % (s, gain * 100, pk * 100, "-" if floor is None else "%.4f" % floor))
                     age = time.time() - (lf[s][0] if s in lf and lf[s][1] == "buy" else first[s])
-                    cut = (not hit) and eq > BANKROLL * (1 + CUT_ON) and ((gain <= -CUT_DD and age >= CUT_AGE) or (gain <= -FAST_DD and age >= FAST_AGE))
+                    cut = (not hit) and (gain <= -HARD_DD and age >= FAST_AGE or eq > BANKROLL * (1 + CUT_ON) and ((gain <= -CUT_DD and age >= CUT_AGE) or (gain <= -FAST_DD and age >= FAST_AGE)))
                     if below[s] >= (1 if pk >= 0.02 else CONFIRM) or cut:
                         px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True) if not cut else rp(bid * 0.99)
                         o = osell.get(s)
@@ -361,6 +375,12 @@ def main():
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
                         continue
+                    if time.time() < halt_until:
+                        stat.append("%s day-brake" % s)
+                        continue
+                    if len(pos) + len(obuy) >= MAX_POS:
+                        stat.append("%s max-pos" % s)
+                        continue
                     _n = datetime.now(ET)
                     _m = _n.hour * 60 + _n.minute
                     if _n.weekday() < 5 and 565 <= _m < 580:
@@ -374,7 +394,7 @@ def main():
                     if mult <= 0:
                         stat.append("%s learn-blocked %s %+.1f%%" % (s, code, est * 100))
                         continue
-                    qty = int(min(BANKROLL * USE / max(3, len(live)) * mult, cash * 0.98) // ask)
+                    qty = int(min(BANKROLL * USE / max(3, len(live)) * mult, eq * POS_CAP, cash * 0.98) // ask)
                     if qty < 1:
                         continue
                     px = rp(ask * 1.004, True)
