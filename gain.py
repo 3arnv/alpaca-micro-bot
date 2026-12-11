@@ -34,8 +34,11 @@ AUTO_MIN = 40.0
 MAX_SYMS = 10
 REENTRY = 900
 CUT_ON = 0.003
-CUT_DD = 0.04
-CUT_AGE = 300
+CUT_DD = 0.03
+CUT_AGE = 90
+FAST_DD = 0.08
+FAST_AGE = 20
+HOT = set()
 LEARN_N = 3
 LEARN_EVERY = 120
 ET = ZoneInfo("America/New_York")
@@ -96,8 +99,11 @@ def autos(have):
     out = []
     try:
         mv = screen.get_market_movers(MarketMoversRequest(top=30))
+        HOT.clear()
         for g in sorted(mv.gainers, key=lambda g: -g.percent_change):
             x = g.symbol
+            if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN:
+                HOT.add(x)
             if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN and x not in have:
                 out.append((x, float(g.percent_change)))
     except Exception as e:
@@ -110,11 +116,11 @@ def tier(px):
 
 
 def rising(h):
-    if len(h) < 20:
+    if len(h) < 30:
         return False
     a = sum(h[-10:]) / 10
     b = sum(h[-20:-10]) / 10
-    return a >= b and h[-1] >= a * 0.998 and h[-1] >= max(h) * 0.96
+    return a >= b * 1.001 and h[-1] >= a * 0.998 and h[-1] >= max(h) * 0.985
 
 
 def code_of(s, ask, sess, pc):
@@ -196,8 +202,8 @@ def fills():
     return out
 
 
-def reentry_ok(lf):
-    return bool(lf) and lf[1] == "sell" and lf[2] > lf[3] and time.time() - lf[0] >= REENTRY
+def reentry_ok(lf, s):
+    return s in HOT and bool(lf) and lf[1] == "sell" and lf[2] > lf[3] and time.time() - lf[0] >= REENTRY
 
 
 def _hang(a, b):
@@ -315,7 +321,8 @@ def main():
                     hit = floor is not None and bid <= floor and bid > avg * (1 + FLOOR / 2)
                     below[s] = below.get(s, 0) + 1 if hit else 0
                     stat.append("%s %+.1f%% pk %+.1f%% fl %s" % (s, gain * 100, pk * 100, "-" if floor is None else "%.4f" % floor))
-                    cut = (not hit) and gain <= -CUT_DD and time.time() - first[s] >= CUT_AGE and eq > BANKROLL * (1 + CUT_ON)
+                    age = time.time() - (lf[s][0] if s in lf and lf[s][1] == "buy" else first[s])
+                    cut = (not hit) and eq > BANKROLL * (1 + CUT_ON) and ((gain <= -CUT_DD and age >= CUT_AGE) or (gain <= -FAST_DD and age >= FAST_AGE))
                     if below[s] >= (1 if pk >= 0.02 else CONFIRM) or cut:
                         px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True) if not cut else rp(bid * 0.99)
                         o = osell.get(s)
@@ -335,7 +342,7 @@ def main():
                             log.info("%s %s x%d @%s peak %+.2f%% now %+.2f%%", "CUT" if cut else "SELL", s, qty, px, pk * 100, gain * 100)
                         except Exception as e:
                             log.warning("sell failed %s %s", s, e)
-                elif s in done and not reentry_ok(lf.get(s)):
+                elif s in done and not reentry_ok(lf.get(s), s):
                     if s not in sold:
                         sold.add(s)
                         log.info("CLOSED %s", s)
@@ -353,6 +360,11 @@ def main():
                         continue
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
+                        continue
+                    _n = datetime.now(ET)
+                    _m = _n.hour * 60 + _n.minute
+                    if _n.weekday() < 5 and 565 <= _m < 580:
+                        stat.append("%s open-wait" % s)
                         continue
                     if not rising(h):
                         stat.append("%s not-rising" % s)
