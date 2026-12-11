@@ -1,5 +1,4 @@
 import os
-import sys
 import csv
 import math
 import time
@@ -7,7 +6,7 @@ import signal
 import logging
 import random
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from alpaca.trading.client import TradingClient
@@ -20,12 +19,12 @@ from alpaca.data.enums import DataFeed
 
 BANKROLL = 20000
 USE = 0.95
-MAX_SPREAD = 0.05
+MAX_SPREAD = 0.03
 ARM = 0.03
 KEEP = 0.65
 FLOOR = 0.002
 CONFIRM = 2
-SAMPLE = 3
+SAMPLE = 5
 BUY_WAIT = 45
 SELL_WAIT = 20
 LOG = "gain_trades.csv"
@@ -37,16 +36,24 @@ CUT_ON = 0.003
 CUT_DD = 0.03
 CUT_AGE = 90
 FAST_DD = 0.08
-FAST_AGE = 20
+FAST_AGE = 10
 HOT = set()
-MAX_POS = 4
-POS_CAP = 0.15
-HARD_DD = 0.10
+MAX_POS = 5
+POS_CAP = 0.12
+HARD_DD = 0.06
 DD_HALT = 0.005
 HALT_SEC = 1800
-DAY_LOCK = 0.005
-LEARN_N = 3
-LEARN_EVERY = 120
+LEARN_N = 5
+LEARN_EVERY = 300
+STALE_SEC = 360
+MAX_DAY_LOSS = 0.015
+EOD_SELL_MIN = 955
+EOD_BUY_MIN = 945
+MIN_PRICE = 0.50
+CONSEC_LOSS_MAX = 3
+CONSEC_LOSS_PAUSE = 600
+MAX_HOLD = 1800
+SELL_SPREAD_MAX = 0.08
 ET = ZoneInfo("America/New_York")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -101,6 +108,21 @@ def quote(sym, sess):
     return None
 
 
+def batch_quotes(syms, sess):
+    if not syms:
+        return {}
+    feed = DataFeed.OVERNIGHT if sess == "overnight" else DataFeed.IEX
+    out = {}
+    try:
+        qs = data.get_stock_latest_quote(StockLatestQuoteRequest(symbol_or_symbols=syms, feed=feed))
+        for s, q in qs.items():
+            if q.bid_price and q.ask_price and q.ask_price >= q.bid_price > 0:
+                out[s] = (float(q.bid_price), float(q.ask_price))
+    except Exception as e:
+        log.warning("batch quote failed %s", e)
+    return out
+
+
 def autos(have):
     out = []
     try:
@@ -110,8 +132,8 @@ def autos(have):
             x = g.symbol
             if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN:
                 HOT.add(x)
-            if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN and x not in have:
-                out.append((x, float(g.percent_change)))
+                if x not in have:
+                    out.append((x, float(g.percent_change)))
     except Exception as e:
         log.warning("auto movers failed %s", e)
     return out
@@ -122,11 +144,17 @@ def tier(px):
 
 
 def rising(h):
-    if len(h) < 30:
+    if len(h) < 40:
         return False
     a = sum(h[-10:]) / 10
     b = sum(h[-20:-10]) / 10
-    return a >= b * 1.001 and h[-1] >= a * 0.998 and h[-1] >= max(h) * 0.985
+    c = sum(h[-30:-20]) / 10
+    if not (a >= b * 1.002 and b >= c * 0.999):
+        return False
+    if h[-1] < a * 0.998 or h[-1] < max(h) * 0.99:
+        return False
+    avg5 = sum(h[-5:]) / 5
+    return h[-1] >= avg5 and h[-2] >= avg5 * 0.999
 
 
 def code_of(s, ask, sess, pc):
@@ -140,7 +168,7 @@ def code_of(s, ask, sess, pc):
 def learn_hist():
     st = {}
     try:
-        from datetime import timedelta
+        now_ts = time.time()
         od = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, after=datetime.now(timezone.utc) - timedelta(days=30)))
         od = [o for o in od if float(o.filled_qty or 0) > 0 and o.filled_avg_price]
         od.sort(key=lambda o: o.filled_at or o.submitted_at)
@@ -151,17 +179,19 @@ def learn_hist():
             if o.side == OrderSide.BUY:
                 cid = str(getattr(o, "client_order_id", "") or "")
                 code = cid[2:6] if cid.startswith("g-") and len(cid) >= 6 else "u" + "x" + "x" + tier(px)
-                lots.setdefault(o.symbol, []).append([q, px, code])
+                lots.setdefault(o.symbol, []).append([q, px, code, o.filled_at])
             else:
                 L = lots.get(o.symbol, [])
                 while q > 0 and L:
                     t = min(q, L[0][0])
                     r = px / L[0][1] - 1
+                    age_days = (now_ts - L[0][3].timestamp()) / 86400 if L[0][3] else 30
+                    w = 2.0 if age_days < 1 else 1.5 if age_days < 3 else 1.0
                     for dim, val in zip("dshp", L[0][2]):
                         v = st.setdefault(dim + val, [0, 0, 0.0])
-                        v[0] += 1
-                        v[1] += 1 if r > 0 else 0
-                        v[2] += r
+                        v[0] += w
+                        v[1] += w if r > 0 else 0
+                        v[2] += r * w
                     L[0][0] -= t
                     q -= t
                     if L[0][0] <= 1e-9:
@@ -182,7 +212,7 @@ def judge(st, code):
         return 0.5, 0.0
     est /= k
     if est < -0.01:
-        return (0.25 if random.random() < 0.15 else 0.0), est
+        return (0.25 if random.random() < 0.05 else 0.0), est
     if est > 0.01:
         return min(1.5, 1 + est * 20), est
     return 1.0, est
@@ -227,6 +257,10 @@ def main():
     lf, lf_at = {}, 0
     dm = {}
     lst, learn_at = {}, 0
+    losers_today = set()
+    consec_losses = 0
+    loss_pause_until = 0
+    halved = set()
     eqhi, eqday, halt_until = 0.0, None, 0
     try:
         today = datetime.now(ET).date()
@@ -254,8 +288,7 @@ def main():
                 log.info("HELD adopt %s", p.symbol)
     except Exception as e:
         log.warning("adopt failed %s", e)
-    per = BANKROLL * USE / max(1, len(live))
-    log.info("gain started symbols=%s per=%.0f", live, per)
+    log.info("gain started symbols=%s", live)
     while True:
         n += 1
         if loops and n > loops:
@@ -285,6 +318,18 @@ def main():
             if time.time() - lf_at > 60:
                 lf_at = time.time()
                 lf = fills()
+                losers_today = {sym for sym, f in lf.items() if f[1] == "sell" and f[2] < f[3]}
+                sells_today = sorted([(f[0], f[2] >= f[3]) for sym, f in lf.items() if f[1] == "sell"], key=lambda x: -x[0])
+                cl = 0
+                for _, won in sells_today:
+                    if not won:
+                        cl += 1
+                    else:
+                        break
+                if cl >= CONSEC_LOSS_MAX and consec_losses < CONSEC_LOSS_MAX:
+                    loss_pause_until = time.time() + CONSEC_LOSS_PAUSE
+                    log.info("CONSEC LOSS PAUSE %d losses in a row, pausing buys %ds", cl, CONSEC_LOSS_PAUSE)
+                consec_losses = cl
             if time.time() - learn_at > LEARN_EVERY:
                 learn_at = time.time()
                 lst = learn_hist()
@@ -299,11 +344,18 @@ def main():
             td = datetime.now(ET).date()
             if eqday != td:
                 eqday, eqhi = td, eq
+                hist.clear()
+                halved.clear()
             eqhi = max(eqhi, eq)
             if eq < eqhi * (1 - DD_HALT) and time.time() > halt_until:
                 halt_until = time.time() + HALT_SEC
                 eqhi = eq
                 log.info("DAY BRAKE eq=%.2f pause buys %ds", eq, HALT_SEC)
+            _eod_now = datetime.now(ET)
+            _eod_m = _eod_now.hour * 60 + _eod_now.minute
+            eod_sell = _eod_now.weekday() < 5 and _eod_m >= EOD_SELL_MIN
+            eod_no_buy = _eod_now.weekday() < 5 and _eod_m >= EOD_BUY_MIN
+            day_loss_halt = dayr < -MAX_DAY_LOSS
             pos = {p.symbol: p for p in trading.get_all_positions()}
             orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
             obuy = {o.symbol: o for o in orders if o.side == OrderSide.BUY}
@@ -314,9 +366,12 @@ def main():
                         trading.cancel_order_by_id(o.id)
                     except Exception:
                         pass
+            quotes = batch_quotes(live, sess)
             stat = []
             for s in live:
-                q = quote(s, sess)
+                q = quotes.get(s)
+                if q is None:
+                    q = quote(s, sess)
                 if s in pos:
                     done.add(s)
                     p = pos[s]
@@ -341,9 +396,25 @@ def main():
                     below[s] = below.get(s, 0) + 1 if hit else 0
                     stat.append("%s %+.1f%% pk %+.1f%% fl %s" % (s, gain * 100, pk * 100, "-" if floor is None else "%.4f" % floor))
                     age = time.time() - (lf[s][0] if s in lf and lf[s][1] == "buy" else first[s])
-                    cut = (not hit) and (gain <= -HARD_DD and age >= FAST_AGE or eq > BANKROLL * (1 + CUT_ON) and ((gain <= -CUT_DD and age >= CUT_AGE) or (gain <= -FAST_DD and age >= FAST_AGE)))
+                    stale = abs(gain) < 0.008 and age >= STALE_SEC
+                    too_long = age >= MAX_HOLD and gain < 0.01
+                    cut = eod_sell or stale or too_long or ((not hit) and (gain <= -HARD_DD and age >= FAST_AGE or gain <= -0.03 and age >= 45 or gain <= -0.02 and age >= 120 or eq > BANKROLL * (1 + CUT_ON) and ((gain <= -CUT_DD and age >= CUT_AGE) or (gain <= -FAST_DD and age >= FAST_AGE))))
+                    if s not in halved and gain >= 0.05 and qty >= 2 and not cut and s not in osell:
+                        hq = qty // 2
+                        hpx = rp(bid * 0.998, True)
+                        try:
+                            trading.submit_order(LimitOrderRequest(symbol=s, qty=hq, side=OrderSide.SELL, time_in_force=TimeInForce.DAY, limit_price=hpx, extended_hours=True))
+                            halved.add(s)
+                            note("sell", s, hq, hpx, "PARTIAL +%.1f%%" % (gain * 100))
+                            log.info("PARTIAL %s x%d @%s gain %+.2f%%", s, hq, hpx, gain * 100)
+                        except Exception as e:
+                            log.warning("partial sell failed %s %s", s, e)
+                        continue
                     if below[s] >= (1 if pk >= 0.02 else CONFIRM) or cut:
-                        px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True) if not cut else rp(bid * 0.99)
+                        if not eod_sell and ask > 0 and (ask - bid) / ask > SELL_SPREAD_MAX:
+                            stat.append("%s sell-spread-wide" % s)
+                            continue
+                        px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True) if not cut else rp(bid * 0.997)
                         o = osell.get(s)
                         if o is not None and (datetime.now(timezone.utc) - o.submitted_at).total_seconds() < SELL_WAIT:
                             continue
@@ -357,13 +428,18 @@ def main():
                             trading.submit_order(LimitOrderRequest(symbol=s, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.DAY, limit_price=px, extended_hours=True))
                             if cut:
                                 eq -= qty * (bid - px)
-                            note("sell", s, qty, px, ("CUT " if cut else "") + "peak %+.2f%% now %+.2f%%" % (pk * 100, gain * 100))
-                            log.info("%s %s x%d @%s peak %+.2f%% now %+.2f%%", "CUT" if cut else "SELL", s, qty, px, pk * 100, gain * 100)
+                            reason = "EOD" if eod_sell else "STALE" if stale else "MAX-HOLD" if too_long else "HARD-DD" if gain <= -HARD_DD else "TIER-3%" if gain <= -0.03 else "TIER-2%" if gain <= -0.02 else "GREEN-CUT" if eq > BANKROLL * (1 + CUT_ON) else "CUT"
+                            note("sell", s, qty, px, ("%s " % reason if cut else "") + "peak %+.2f%% now %+.2f%%" % (pk * 100, gain * 100))
+                            log.info("%s %s x%d @%s peak %+.2f%% now %+.2f%%", reason if cut else "SELL", s, qty, px, pk * 100, gain * 100)
                         except Exception as e:
                             log.warning("sell failed %s %s", s, e)
                 elif s in done and not reentry_ok(lf.get(s), s):
                     if s not in sold:
                         sold.add(s)
+                        halved.discard(s)
+                        peak.pop(s, None)
+                        first.pop(s, None)
+                        below.pop(s, None)
                         log.info("CLOSED %s", s)
                     stat.append("%s closed" % s)
                 else:
@@ -380,8 +456,23 @@ def main():
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
                         continue
-                    if dayr >= DAY_LOCK:
-                        stat.append("%s green-lock" % s)
+                    if sess == "overnight":
+                        stat.append("%s overnight-no-buy" % s)
+                        continue
+                    if ask < MIN_PRICE:
+                        stat.append("%s too-cheap" % s)
+                        continue
+                    if eod_no_buy:
+                        stat.append("%s eod-no-buy" % s)
+                        continue
+                    if day_loss_halt:
+                        stat.append("%s day-loss-halt" % s)
+                        continue
+                    if s in losers_today:
+                        stat.append("%s blacklisted" % s)
+                        continue
+                    if time.time() < loss_pause_until:
+                        stat.append("%s consec-loss-pause" % s)
                         continue
                     if time.time() < halt_until:
                         stat.append("%s day-brake" % s)
@@ -391,7 +482,7 @@ def main():
                         continue
                     _n = datetime.now(ET)
                     _m = _n.hour * 60 + _n.minute
-                    if _n.weekday() < 5 and 565 <= _m < 580:
+                    if _n.weekday() < 5 and 565 <= _m < 600:
                         stat.append("%s open-wait" % s)
                         continue
                     if not rising(h):
@@ -402,14 +493,16 @@ def main():
                     if mult <= 0:
                         stat.append("%s learn-blocked %s %+.1f%%" % (s, code, est * 100))
                         continue
-                    qty = int(min(BANKROLL * USE / max(3, len(live)) * mult, eq * POS_CAP, cash * 0.98) // ask)
+                    gainer_pct = dm.get(s, 50)
+                    vol_scale = 1.0 if gainer_pct < 60 else 0.7 if gainer_pct < 100 else 0.5 if gainer_pct < 200 else 0.3
+                    qty = int(min(BANKROLL * USE / max(3, len(live)) * mult * vol_scale, eq * POS_CAP, cash * 0.98) // ask)
                     if qty < 1:
                         continue
-                    px = rp(ask * 1.004, True)
+                    px = rp(ask * 1.002, True)
                     try:
                         trading.submit_order(LimitOrderRequest(symbol=s, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY, limit_price=px, extended_hours=True, client_order_id="g-%s-%s" % (code, uuid.uuid4().hex[:10])))
                         cash -= qty * ask
-                        note("buy", s, qty, px, "gainer")
+                        note("buy", s, qty, px, "gainer %.0f%% code=%s est=%+.1f%%" % (dm.get(s, 0), code, est * 100))
                         log.info("BUY %s x%d @%s code=%s est=%+.2f%% mult=%.2f", s, qty, px, code, est * 100, mult)
                     except Exception as e:
                         log.warning("buy failed %s %s", s, e)
