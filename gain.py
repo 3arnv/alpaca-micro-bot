@@ -44,6 +44,7 @@ POS_CAP = 0.15
 HARD_DD = 0.10
 DD_HALT = 0.005
 HALT_SEC = 1800
+DAY_LOCK = 0.005
 LEARN_N = 3
 LEARN_EVERY = 120
 ET = ZoneInfo("America/New_York")
@@ -291,6 +292,10 @@ def main():
             acct = trading.get_account()
             eq = float(acct.equity)
             cash = float(acct.cash)
+            try:
+                dayr = eq / float(acct.last_equity) - 1
+            except Exception:
+                dayr = 0.0
             td = datetime.now(ET).date()
             if eqday != td:
                 eqday, eqhi = td, eq
@@ -374,6 +379,9 @@ def main():
                         continue
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
+                        continue
+                    if dayr >= DAY_LOCK:
+                        stat.append("%s green-lock" % s)
                         continue
                     if time.time() < halt_until:
                         stat.append("%s day-brake" % s)
