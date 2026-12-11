@@ -29,7 +29,8 @@ SELL_WAIT = 20
 LOG = "gain_trades.csv"
 AUTO = os.environ.get("AUTO", "1") == "1"
 AUTO_MIN = 40.0
-MAX_SYMS = 6
+MAX_SYMS = 10
+REENTRY = 900
 CUT_ON = 0.003
 CUT_DD = 0.04
 CUT_AGE = 300
@@ -92,7 +93,7 @@ def autos(have):
     out = []
     try:
         mv = screen.get_market_movers(MarketMoversRequest(top=30))
-        for g in mv.gainers:
+        for g in sorted(mv.gainers, key=lambda g: -g.percent_change):
             x = g.symbol
             if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN and x not in have:
                 out.append(x)
@@ -158,6 +159,30 @@ def tier_rule(st, k):
     return True, 1.0
 
 
+def fills():
+    out = {}
+    try:
+        today = datetime.now(ET).date()
+        od = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=200))
+        od = [o for o in od if float(o.filled_qty or 0) > 0 and o.filled_avg_price and o.filled_at and o.filled_at.astimezone(ET).date() == today]
+        od.sort(key=lambda o: o.filled_at)
+        lastbuy = {}
+        for o in od:
+            px = float(o.filled_avg_price)
+            if o.side == OrderSide.BUY:
+                lastbuy[o.symbol] = px
+                out[o.symbol] = (o.filled_at.timestamp(), "buy", px, px)
+            else:
+                out[o.symbol] = (o.filled_at.timestamp(), "sell", px, lastbuy.get(o.symbol, px))
+    except Exception as e:
+        log.warning("fills failed %s", e)
+    return out
+
+
+def reentry_ok(lf):
+    return bool(lf) and lf[1] == "sell" and lf[2] > lf[3] and time.time() - lf[0] >= REENTRY
+
+
 def _hang(a, b):
     raise TimeoutError("hung call")
 
@@ -170,6 +195,7 @@ def main():
     ok = {}
     auto_at = 0
     hist, first = {}, {}
+    lf, lf_at = {}, 0
     lst, learn_at = {}, 0
     try:
         today = datetime.now(ET).date()
@@ -214,7 +240,7 @@ def main():
                 continue
             if AUTO and time.time() - auto_at > 60 and len(live) < MAX_SYMS:
                 auto_at = time.time()
-                for x in autos(set(live) | set(SYMS) | done):
+                for x in autos(set(live) | set(SYMS)):
                     if len(live) >= MAX_SYMS:
                         break
                     try:
@@ -224,6 +250,9 @@ def main():
                             log.info("AUTO add %s", x)
                     except Exception:
                         pass
+            if time.time() - lf_at > 60:
+                lf_at = time.time()
+                lf = fills()
             if time.time() - learn_at > 600:
                 learn_at = time.time()
                 lst = learn_hist()
@@ -288,7 +317,7 @@ def main():
                             log.info("%s %s x%d @%s peak %+.2f%% now %+.2f%%", "CUT" if cut else "SELL", s, qty, px, pk * 100, gain * 100)
                         except Exception as e:
                             log.warning("sell failed %s %s", s, e)
-                elif s in done:
+                elif s in done and not reentry_ok(lf.get(s)):
                     if s not in sold:
                         sold.add(s)
                         log.info("CLOSED %s", s)
