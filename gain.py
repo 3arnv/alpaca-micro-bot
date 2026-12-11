@@ -30,6 +30,10 @@ LOG = "gain_trades.csv"
 AUTO = os.environ.get("AUTO", "1") == "1"
 AUTO_MIN = 40.0
 MAX_SYMS = 6
+CUT_ON = 0.003
+CUT_DD = 0.04
+CUT_AGE = 300
+LEARN_N = 4
 ET = ZoneInfo("America/New_York")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -97,6 +101,63 @@ def autos(have):
     return out
 
 
+def tier(px):
+    return "a" if px < 1.5 else "b" if px < 4 else "c" if px < 10 else "d"
+
+
+def rising(h):
+    if len(h) < 20:
+        return False
+    a = sum(h[-10:]) / 10
+    b = sum(h[-20:-10]) / 10
+    return a >= b and h[-1] >= a * 0.998 and h[-1] >= max(h) * 0.96
+
+
+def learn_hist():
+    st = {}
+    try:
+        from datetime import timedelta
+        od = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, after=datetime.now(timezone.utc) - timedelta(days=14)))
+        od = [o for o in od if float(o.filled_qty or 0) > 0 and o.filled_avg_price]
+        od.sort(key=lambda o: o.filled_at or o.submitted_at)
+        lots = {}
+        for o in od:
+            q = float(o.filled_qty)
+            px = float(o.filled_avg_price)
+            if o.side == OrderSide.BUY:
+                lots.setdefault(o.symbol, []).append([q, px])
+            else:
+                L = lots.get(o.symbol, [])
+                while q > 0 and L:
+                    t = min(q, L[0][0])
+                    r = px / L[0][1] - 1
+                    k = tier(L[0][1])
+                    v = st.setdefault(k, [0, 0, 0.0])
+                    v[0] += 1
+                    v[1] += 1 if r > 0 else 0
+                    v[2] += r
+                    L[0][0] -= t
+                    q -= t
+                    if L[0][0] <= 1e-9:
+                        L.pop(0)
+    except Exception as e:
+        log.warning("learn failed %s", e)
+    return st
+
+
+def tier_rule(st, k):
+    v = st.get(k)
+    if not v or v[0] < LEARN_N:
+        return True, 1.0
+    wr = v[1] / v[0]
+    av = v[2] / v[0]
+    if wr < 0.35 or av < -0.03:
+        return False, 0.0
+    if wr >= 0.65 and av > 0:
+        return True, 1.3
+    return True, 1.0
+
+
 def _hang(a, b):
     raise TimeoutError("hung call")
 
@@ -108,6 +169,8 @@ def main():
     peak, below, done, sold = {}, {}, set(), set()
     ok = {}
     auto_at = 0
+    hist, first = {}, {}
+    lst, learn_at = {}, 0
     try:
         today = datetime.now(ET).date()
         for o in trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=200)):
@@ -161,6 +224,11 @@ def main():
                             log.info("AUTO add %s", x)
                     except Exception:
                         pass
+            if time.time() - learn_at > 600:
+                learn_at = time.time()
+                lst = learn_hist()
+                for k, v in sorted(lst.items()):
+                    log.info("learn tier=%s n=%d win=%d avg=%+.2f%% rule=%s", k, v[0], v[1], v[2] / v[0] * 100, tier_rule(lst, k))
             acct = trading.get_account()
             eq = float(acct.equity)
             cash = float(acct.cash)
@@ -186,6 +254,7 @@ def main():
                         stat.append("%s no-quote" % s)
                         continue
                     bid, ask = q
+                    first.setdefault(s, time.time())
                     peak[s] = max(peak.get(s, avg), bid)
                     gain = bid / avg - 1
                     pk = peak[s] / avg - 1
@@ -199,8 +268,9 @@ def main():
                     hit = floor is not None and bid <= floor and bid > avg * (1 + FLOOR / 2)
                     below[s] = below.get(s, 0) + 1 if hit else 0
                     stat.append("%s %+.1f%% pk %+.1f%% fl %s" % (s, gain * 100, pk * 100, "-" if floor is None else "%.4f" % floor))
-                    if below[s] >= (1 if pk >= 0.02 else CONFIRM):
-                        px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True)
+                    cut = (not hit) and gain <= -CUT_DD and time.time() - first[s] >= CUT_AGE and eq > BANKROLL * (1 + CUT_ON)
+                    if below[s] >= (1 if pk >= 0.02 else CONFIRM) or cut:
+                        px = rp(max(bid * 0.998, avg * (1 + FLOOR / 2)), True) if not cut else rp(bid * 0.99)
                         o = osell.get(s)
                         if o is not None and (datetime.now(timezone.utc) - o.submitted_at).total_seconds() < SELL_WAIT:
                             continue
@@ -212,8 +282,10 @@ def main():
                             continue
                         try:
                             trading.submit_order(LimitOrderRequest(symbol=s, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.DAY, limit_price=px, extended_hours=True))
-                            note("sell", s, qty, px, "peak %+.2f%% now %+.2f%%" % (pk * 100, gain * 100))
-                            log.info("SELL %s x%d @%s peak %+.2f%% now %+.2f%%", s, qty, px, pk * 100, gain * 100)
+                            if cut:
+                                eq -= qty * (bid - px)
+                            note("sell", s, qty, px, ("CUT " if cut else "") + "peak %+.2f%% now %+.2f%%" % (pk * 100, gain * 100))
+                            log.info("%s %s x%d @%s peak %+.2f%% now %+.2f%%", "CUT" if cut else "SELL", s, qty, px, pk * 100, gain * 100)
                         except Exception as e:
                             log.warning("sell failed %s %s", s, e)
                 elif s in done:
@@ -226,13 +298,23 @@ def main():
                         stat.append("%s waiting-no-quote" % s)
                         continue
                     bid, ask = q
+                    h = hist.setdefault(s, [])
+                    h.append((bid + ask) / 2)
+                    del h[:-120]
                     if (ask - bid) / ask > MAX_SPREAD:
                         stat.append("%s wide-spread" % s)
                         continue
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
                         continue
-                    qty = int(min(BANKROLL * USE / max(3, len(live)), cash * 0.98) // ask)
+                    if not rising(h):
+                        stat.append("%s not-rising" % s)
+                        continue
+                    allow, mult = tier_rule(lst, tier(ask))
+                    if not allow:
+                        stat.append("%s tier-blocked" % s)
+                        continue
+                    qty = int(min(BANKROLL * USE / max(3, len(live)) * mult, cash * 0.98) // ask)
                     if qty < 1:
                         continue
                     px = rp(ask * 1.004, True)
