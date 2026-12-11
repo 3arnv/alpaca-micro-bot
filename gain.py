@@ -5,6 +5,8 @@ import math
 import time
 import signal
 import logging
+import random
+import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -34,7 +36,8 @@ REENTRY = 900
 CUT_ON = 0.003
 CUT_DD = 0.04
 CUT_AGE = 300
-LEARN_N = 4
+LEARN_N = 3
+LEARN_EVERY = 120
 ET = ZoneInfo("America/New_York")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -96,7 +99,7 @@ def autos(have):
         for g in sorted(mv.gainers, key=lambda g: -g.percent_change):
             x = g.symbol
             if x.isalpha() and x.isupper() and len(x) <= 5 and g.price >= 1 and g.percent_change >= AUTO_MIN and x not in have:
-                out.append(x)
+                out.append((x, float(g.percent_change)))
     except Exception as e:
         log.warning("auto movers failed %s", e)
     return out
@@ -114,11 +117,19 @@ def rising(h):
     return a >= b and h[-1] >= a * 0.998 and h[-1] >= max(h) * 0.96
 
 
+def code_of(s, ask, sess, pc):
+    d = "u" if pc is None else "a" if pc < 70 else "b" if pc < 150 else "c"
+    h = datetime.now(ET)
+    m = h.hour * 60 + h.minute
+    hb = "p" if 240 <= m < 570 else "o" if 570 <= m < 660 else "m" if m < 900 and m >= 660 else "c" if 900 <= m < 960 else "x"
+    return d + sess[0] + hb + tier(ask)
+
+
 def learn_hist():
     st = {}
     try:
         from datetime import timedelta
-        od = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, after=datetime.now(timezone.utc) - timedelta(days=14)))
+        od = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, after=datetime.now(timezone.utc) - timedelta(days=30)))
         od = [o for o in od if float(o.filled_qty or 0) > 0 and o.filled_avg_price]
         od.sort(key=lambda o: o.filled_at or o.submitted_at)
         lots = {}
@@ -126,17 +137,19 @@ def learn_hist():
             q = float(o.filled_qty)
             px = float(o.filled_avg_price)
             if o.side == OrderSide.BUY:
-                lots.setdefault(o.symbol, []).append([q, px])
+                cid = str(getattr(o, "client_order_id", "") or "")
+                code = cid[2:6] if cid.startswith("g-") and len(cid) >= 6 else "u" + "x" + "x" + tier(px)
+                lots.setdefault(o.symbol, []).append([q, px, code])
             else:
                 L = lots.get(o.symbol, [])
                 while q > 0 and L:
                     t = min(q, L[0][0])
                     r = px / L[0][1] - 1
-                    k = tier(L[0][1])
-                    v = st.setdefault(k, [0, 0, 0.0])
-                    v[0] += 1
-                    v[1] += 1 if r > 0 else 0
-                    v[2] += r
+                    for dim, val in zip("dshp", L[0][2]):
+                        v = st.setdefault(dim + val, [0, 0, 0.0])
+                        v[0] += 1
+                        v[1] += 1 if r > 0 else 0
+                        v[2] += r
                     L[0][0] -= t
                     q -= t
                     if L[0][0] <= 1e-9:
@@ -146,17 +159,21 @@ def learn_hist():
     return st
 
 
-def tier_rule(st, k):
-    v = st.get(k)
-    if not v or v[0] < LEARN_N:
-        return True, 1.0
-    wr = v[1] / v[0]
-    av = v[2] / v[0]
-    if wr < 0.35 or av < -0.03:
-        return False, 0.0
-    if wr >= 0.65 and av > 0:
-        return True, 1.3
-    return True, 1.0
+def judge(st, code):
+    est, k = 0.0, 0
+    for dim, val in zip("dshp", code):
+        v = st.get(dim + val)
+        if v and v[0] >= LEARN_N:
+            est += v[2] / (v[0] + 2)
+            k += 1
+    if k == 0:
+        return 0.5, 0.0
+    est /= k
+    if est < -0.01:
+        return (0.25 if random.random() < 0.15 else 0.0), est
+    if est > 0.01:
+        return min(1.5, 1 + est * 20), est
+    return 1.0, est
 
 
 def fills():
@@ -196,6 +213,7 @@ def main():
     auto_at = 0
     hist, first = {}, {}
     lf, lf_at = {}, 0
+    dm = {}
     lst, learn_at = {}, 0
     try:
         today = datetime.now(ET).date()
@@ -240,7 +258,8 @@ def main():
                 continue
             if AUTO and time.time() - auto_at > 60 and len(live) < MAX_SYMS:
                 auto_at = time.time()
-                for x in autos(set(live) | set(SYMS)):
+                for x, pcv in autos(set(live) | set(SYMS)):
+                    dm[x] = pcv
                     if len(live) >= MAX_SYMS:
                         break
                     try:
@@ -253,11 +272,10 @@ def main():
             if time.time() - lf_at > 60:
                 lf_at = time.time()
                 lf = fills()
-            if time.time() - learn_at > 600:
+            if time.time() - learn_at > LEARN_EVERY:
                 learn_at = time.time()
                 lst = learn_hist()
-                for k, v in sorted(lst.items()):
-                    log.info("learn tier=%s n=%d win=%d avg=%+.2f%% rule=%s", k, v[0], v[1], v[2] / v[0] * 100, tier_rule(lst, k))
+                log.info("learn %s", " ".join("%s:%d/%d:%+.1f%%" % (k, v[1], v[0], v[2] / v[0] * 100) for k, v in sorted(lst.items())))
             acct = trading.get_account()
             eq = float(acct.equity)
             cash = float(acct.cash)
@@ -339,19 +357,20 @@ def main():
                     if not rising(h):
                         stat.append("%s not-rising" % s)
                         continue
-                    allow, mult = tier_rule(lst, tier(ask))
-                    if not allow:
-                        stat.append("%s tier-blocked" % s)
+                    code = code_of(s, ask, sess, dm.get(s))
+                    mult, est = judge(lst, code)
+                    if mult <= 0:
+                        stat.append("%s learn-blocked %s %+.1f%%" % (s, code, est * 100))
                         continue
                     qty = int(min(BANKROLL * USE / max(3, len(live)) * mult, cash * 0.98) // ask)
                     if qty < 1:
                         continue
                     px = rp(ask * 1.004, True)
                     try:
-                        trading.submit_order(LimitOrderRequest(symbol=s, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY, limit_price=px, extended_hours=True))
+                        trading.submit_order(LimitOrderRequest(symbol=s, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY, limit_price=px, extended_hours=True, client_order_id="g-%s-%s" % (code, uuid.uuid4().hex[:10])))
                         cash -= qty * ask
                         note("buy", s, qty, px, "gainer")
-                        log.info("BUY %s x%d @%s", s, qty, px)
+                        log.info("BUY %s x%d @%s code=%s est=%+.2f%% mult=%.2f", s, qty, px, code, est * 100, mult)
                     except Exception as e:
                         log.warning("buy failed %s %s", s, e)
             log.info("eq=%.2f cash=%.2f sess=%s | %s", eq, cash, sess, " | ".join(stat))
