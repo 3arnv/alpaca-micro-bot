@@ -125,6 +125,15 @@ def main():
             log.warning("asset %s %s", s, e)
         log.info("symbol %s tradable=%s", s, ok[s])
     live = [s for s in SYMS if ok[s]]
+    try:
+        for p in trading.get_all_positions():
+            if "/" not in p.symbol and p.symbol not in live:
+                live.append(p.symbol)
+                ok[p.symbol] = True
+                done.add(p.symbol)
+                log.info("HELD adopt %s", p.symbol)
+    except Exception as e:
+        log.warning("adopt failed %s", e)
     per = BANKROLL * USE / max(1, len(live))
     log.info("gain started symbols=%s per=%.0f", live, per)
     while True:
