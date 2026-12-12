@@ -52,6 +52,9 @@ EOD_BUY_MIN = 945
 MIN_PRICE = 0.50
 CONSEC_LOSS_MAX = 3
 CONSEC_LOSS_PAUSE = 600
+OVN_MAX_SPREAD = 0.04
+OVN_MAX_POS = 4
+OVN_VOL_SCALE = 0.8
 MAX_HOLD = 1800
 SELL_SPREAD_MAX = 0.08
 ET = ZoneInfo("America/New_York")
@@ -450,14 +453,12 @@ def main():
                     h = hist.setdefault(s, [])
                     h.append((bid + ask) / 2)
                     del h[:-120]
-                    if (ask - bid) / ask > MAX_SPREAD:
+                    _spread_lim = OVN_MAX_SPREAD if sess == "overnight" else MAX_SPREAD
+                    if (ask - bid) / ask > _spread_lim:
                         stat.append("%s wide-spread" % s)
                         continue
                     if s in obuy:
                         stat.append("%s buy-pending" % s)
-                        continue
-                    if sess == "overnight":
-                        stat.append("%s overnight-no-buy" % s)
                         continue
                     if ask < MIN_PRICE:
                         stat.append("%s too-cheap" % s)
@@ -477,7 +478,8 @@ def main():
                     if time.time() < halt_until:
                         stat.append("%s day-brake" % s)
                         continue
-                    if len(pos) + len(obuy) >= MAX_POS:
+                    _max_pos = OVN_MAX_POS if sess == "overnight" else MAX_POS
+                    if len(pos) + len(obuy) >= _max_pos:
                         stat.append("%s max-pos" % s)
                         continue
                     _n = datetime.now(ET)
@@ -495,6 +497,8 @@ def main():
                         continue
                     gainer_pct = dm.get(s, 50)
                     vol_scale = 1.0 if gainer_pct < 60 else 0.7 if gainer_pct < 100 else 0.5 if gainer_pct < 200 else 0.3
+                    if sess == "overnight":
+                        vol_scale *= OVN_VOL_SCALE
                     qty = int(min(BANKROLL * USE / max(3, len(live)) * mult * vol_scale, eq * POS_CAP, cash * 0.98) // ask)
                     if qty < 1:
                         continue
